@@ -1,0 +1,1089 @@
+/* Arrivals front end: draws the map, animates incoming requests and fills the tables. */
+(function () {
+  'use strict';
+
+  const CATEGORIES = {
+    ok: { label: 'Normal', color: '#68c6a0' },
+    client: { label: 'Client error', color: '#8fa3b8' },
+    attack: { label: 'Attack', color: '#d9ac68' },
+    blocked: { label: 'Blocked', color: '#ed807c' },
+    error: { label: 'Server error', color: '#b49be0' }
+  };
+  const MAP = { ocean: '#0d0f11', grid: '#171b1e', land: '#20262a', border: '#353c40', texture: '#30373b', label: '#e2e7e9' };
+  const MAX_ARCS = 400;
+  const LOG_SIZE = 40;
+  // Periods for the attack sources list; the choice is remembered in the browser
+  const ATTACK_WINDOWS = {
+    '15m': { ms: 15 * 60 * 1000, label: 'last 15 min' },
+    '1h': { ms: 60 * 60 * 1000, label: 'last hour' },
+    '24h': { ms: 24 * 60 * 60 * 1000, label: 'last 24 hours' }
+  };
+  const SOURCE_FADE_MS = 3 * 60 * 1000;
+  const POLL_MS = 3000;
+  const RETRY_MAX_MS = 5 * 60 * 1000;
+  const MAX_ZOOM = 5;
+  const ARC_STYLE = {
+    normal: { path: 0.12, pathWidth: 0.8, trail: 1.3, head: 1.4, alpha: 0.75 },
+    notice: { path: 0.17, pathWidth: 0.85, trail: 1.6, head: 1.65, alpha: 0.9 },
+    hostile: { path: 0.3, pathWidth: 1, trail: 2.4, head: 2.6, alpha: 1 }
+  };
+
+  const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
+  const countryName = (cc) => { try { return cc ? regionNames.of(cc) : 'Unknown'; } catch { return cc; } };
+
+  const el = (id) => document.getElementById(id);
+  const canvas = el('map');
+  const ctx = canvas.getContext('2d');
+  const stage = el('stage');
+
+  const state = {
+    server: { name: 'web server', lat: 50.11, lon: 8.68 },
+    hidden: new Set(),
+    paused: false,
+    view: { k: 1, x: 0, y: 0 }, // zoom factor and pan offset on top of the fitted map
+    drag: null,
+    arcs: [],
+    impacts: [],
+    sources: new Map(),
+    totals: { total: 0, byCategory: {}, byCountry: {}, since: Date.now() },
+    attackLog: [],
+    perSecond: new Array(60).fill(0),
+    currentSecond: Math.floor(Date.now() / 1000),
+    log: [],
+    logDirty: true,
+    cursor: null,
+    demo: false,
+    replay: null,
+    attackWindow: '24h'
+  };
+
+  // Current time of the view: the replay clock during a replay, otherwise now
+  const clock = () => (state.replay ? state.replay.virtual : Date.now());
+
+  let width = 0, height = 0, dpr = 1;
+  let projection = null, background = null, serverPoint = [0, 0];
+
+  // Land without Antarctica: the map is fitted to this so the continents sit in the middle
+  const fitShape = {
+    type: 'MultiPolygon',
+    coordinates: window.WORLD.land.filter((poly) => poly[0].some(([, lat]) => lat > -60))
+  };
+
+  // ------------------------------------------------------------ Map
+
+  function resize() {
+    width = Math.max(320, canvas.clientWidth);
+    height = Math.max(200, canvas.clientHeight);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+
+    buildProjection();
+    serverPoint = projection([state.server.lon, state.server.lat]);
+
+    drawBackground();
+    state.arcs = [];
+    for (const s of state.sources.values()) [s.x, s.y] = projection([s.lon, s.lat]);
+  }
+
+  // Fits the continents into the canvas, then applies zoom and pan
+  function buildProjection() {
+    projection = d3.geoNaturalEarth1()
+      .rotate([-state.server.lon, 0])
+      .fitExtent([[16, 16], [width - 16, height - 16]], fitShape);
+    const { k, x, y } = state.view;
+    const [tx, ty] = projection.translate();
+    const cx = width / 2, cy = height / 2;
+    projection.scale(projection.scale() * k).translate([cx + (tx - cx) * k + x, cy + (ty - cy) * k + y]);
+  }
+
+  // Redraws after zoom or pan. With keepArcs (pan only) connections in flight move along with the map.
+  function applyView(keepArcs) {
+    const old = serverPoint;
+    const { k } = state.view;
+    if (k === 1) { state.view.x = 0; state.view.y = 0; }
+    // Zoomed in, one finger moves the map; at full view it scrolls the page
+    canvas.style.touchAction = k > 1 ? 'none' : 'pan-y';
+    state.view.x = Math.max(-width * k / 2, Math.min(width * k / 2, state.view.x));
+    state.view.y = Math.max(-height * k / 2, Math.min(height * k / 2, state.view.y));
+    buildProjection();
+    serverPoint = projection([state.server.lon, state.server.lat]);
+    drawBackground();
+    for (const s of state.sources.values()) [s.x, s.y] = projection([s.lon, s.lat]);
+    if (keepArcs) {
+      const shift = [serverPoint[0] - old[0], serverPoint[1] - old[1]];
+      for (const a of state.arcs) {
+        a.sx += shift[0]; a.tx += shift[0]; a.cx += shift[0];
+        a.sy += shift[1]; a.ty += shift[1]; a.cy += shift[1];
+      }
+      for (const r of state.impacts) { r.x += shift[0]; r.y += shift[1]; }
+    } else {
+      state.arcs = [];
+      state.impacts = [];
+    }
+  }
+
+  function zoomBy(factor, at) {
+    const v = state.view;
+    const k = Math.max(1, Math.min(MAX_ZOOM, v.k * factor));
+    const f = k / v.k;
+    const [mx, my] = at || [width / 2, height / 2];
+    v.x = (width / 2 + v.x - mx) * f + mx - width / 2;
+    v.y = (height / 2 + v.y - my) * f + my - height / 2;
+    v.k = k;
+    applyView();
+  }
+
+  function drawBackground() {
+    background = document.createElement('canvas');
+    background.width = width * dpr;
+    background.height = height * dpr;
+    const g = background.getContext('2d');
+    g.scale(dpr, dpr);
+    const path = d3.geoPath(projection, g);
+    const land = { type: 'MultiPolygon', coordinates: window.WORLD.land };
+
+    g.fillStyle = MAP.ocean;
+    g.fillRect(0, 0, width, height);
+
+    g.beginPath();
+    path(d3.geoGraticule().step([30, 30])());
+    g.strokeStyle = MAP.grid;
+    g.lineWidth = 0.7;
+    g.stroke();
+
+    g.beginPath();
+    path(land);
+    g.fillStyle = MAP.land;
+    g.fill();
+
+    // Fine dot texture on land, drawn as a repeating pattern inside the land shapes
+    const step = Math.max(3, Math.min(5, width / 360));
+    const tile = document.createElement('canvas');
+    tile.width = tile.height = Math.round(step * dpr);
+    const tg = tile.getContext('2d');
+    tg.fillStyle = MAP.texture;
+    tg.fillRect(0, 0, Math.max(1, Math.round(0.8 * dpr)), Math.max(1, Math.round(0.8 * dpr)));
+    const pattern = g.createPattern(tile, 'repeat');
+    pattern.setTransform(new DOMMatrix().scale(1 / dpr));
+    g.fillStyle = pattern;
+    g.fill();
+
+    g.beginPath();
+    path({ type: 'MultiLineString', coordinates: window.WORLD.borders });
+    g.strokeStyle = MAP.border;
+    g.lineWidth = 0.6;
+    g.stroke();
+  }
+
+  // ------------------------------------------------------------ Incoming requests
+
+  function addRequest(req, { count = true, animate = true } = {}) {
+    if (count) {
+      const t = state.totals;
+      const w = req.w || 1; // sampled replay data: one request stands for w requests
+      t.total += w;
+      t.byCategory[req.category] = (t.byCategory[req.category] || 0) + w;
+      if (req.cc) t.byCountry[req.cc] = (t.byCountry[req.cc] || 0) + w;
+      if (isHostile(req)) state.attackLog.push([req.ts, req.cc]);
+      tickRate();
+      state.perSecond[59] += w;
+      state.log.push(req);
+      if (state.log.length > 200) state.log.splice(0, 100);
+      state.logDirty = true;
+    }
+    if (!animate || !projection || req.lat == null || state.hidden.has(req.category)) return;
+
+    const p = projection([req.lon, req.lat]);
+    if (!p || !isFinite(p[0])) return;
+
+    const key = Math.round(req.lon * 2) + ',' + Math.round(req.lat * 2);
+    const src = state.sources.get(key) ||
+      { lon: req.lon, lat: req.lat, x: p[0], y: p[1], count: 0, blocked: 0, category: 'ok' };
+    src.count++;
+    if (isHostile(req)) src.blocked++;
+    src.last = performance.now();
+    src.place = [req.city, req.cc].filter(Boolean).join(', ');
+    if (severity(req.category) >= severity(src.category)) src.category = req.category;
+    state.sources.set(key, src);
+
+    if (state.paused) return;
+    const [sx, sy] = p;
+    const [tx, ty] = serverPoint;
+    const dist = Math.hypot(tx - sx, ty - sy);
+    if (dist < 4) return;
+    state.arcs.push({
+      sx, sy, tx, ty, dist,
+      cx: (sx + tx) / 2,
+      cy: (sy + ty) / 2 - Math.min(dist * 0.32, height * 0.24),
+      start: performance.now(),
+      duration: 1700 + Math.random() * 1600,
+      category: req.category,
+      hostile: isHostile(req)
+    });
+    if (state.arcs.length > MAX_ARCS) state.arcs.splice(0, state.arcs.length - MAX_ARCS);
+    if (isHostile(req)) {
+      state.impacts.push({ x: sx, y: sy, start: performance.now(), duration: 700, r0: 2, r1: 9, category: req.category });
+    }
+  }
+
+  // Attack sources and the heavy arc style: suspicious requests, whether answered or blocked.
+  // Data from before version 1.9 has no "hostile" field; there every attack and block counts.
+  const isHostile = (req) => req.hostile ?? (req.category === 'attack' || req.category === 'blocked');
+
+  function severity(category) {
+    return ['ok', 'client', 'error', 'attack', 'blocked'].indexOf(category);
+  }
+
+  function tickRate() {
+    const now = Math.floor(Date.now() / 1000);
+    const steps = Math.min(now - state.currentSecond, 60);
+    for (let i = 0; i < steps; i++) { state.perSecond.shift(); state.perSecond.push(0); }
+    state.currentSecond = now;
+  }
+
+  // ------------------------------------------------------------ Animation
+
+  let lastFrame = performance.now();
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const delta = now - lastFrame;
+    lastFrame = now;
+    if (!background) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.globalAlpha = 1;
+    if (state.drag) {
+      // While dragging, move the finished picture; it is redrawn properly on release
+      ctx.fillStyle = MAP.ocean;
+      ctx.fillRect(0, 0, width, height);
+      ctx.translate(state.drag.dx, state.drag.dy);
+    }
+    ctx.drawImage(background, 0, 0, width, height);
+
+    // Source locations, fading out over a few minutes
+    for (const [key, s] of state.sources) {
+      const age = (now - s.last) / SOURCE_FADE_MS;
+      if (age > 1) { state.sources.delete(key); continue; }
+      if (state.hidden.has(s.category)) continue;
+      ctx.globalAlpha = 0.85 * (1 - age);
+      ctx.fillStyle = CATEGORIES[s.category].color;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, Math.min(1.8 + Math.log2(s.count) * 0.6, 4.5), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Connections: faint full path with a short bright head travelling along it.
+    // Attacks and blocked requests are drawn heavier and leave a ring where they hit the server.
+    ctx.lineCap = 'round';
+    const active = [];
+    for (const a of state.arcs) {
+      if (state.paused) a.start += delta;
+      const p = (now - a.start) / a.duration;
+      if (p > 1) {
+        if (a.hostile) {
+          state.impacts.push({ x: a.tx, y: a.ty, start: now, duration: 900, r0: 6, r1: 22, category: a.category });
+        }
+        continue;
+      }
+      active.push(a);
+      if (state.hidden.has(a.category)) continue;
+      const hostile = a.hostile;
+      const style = hostile ? ARC_STYLE.hostile : a.category === 'ok' ? ARC_STYLE.normal : ARC_STYLE.notice;
+      const color = CATEGORIES[a.category].color;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+
+      ctx.globalAlpha = style.path;
+      ctx.lineWidth = style.pathWidth;
+      ctx.beginPath();
+      ctx.moveTo(a.sx, a.sy);
+      ctx.quadraticCurveTo(a.cx, a.cy, a.tx, a.ty);
+      ctx.stroke();
+
+      const length = Math.min(0.32, (hostile ? 34 : 27) / Math.max(1, a.dist));
+      ctx.lineWidth = style.trail;
+      for (let j = 0; j < 12; j++) {
+        const t0 = Math.max(0, p - length + (j * length) / 12);
+        const t1 = Math.max(0, p - length + ((j + 1) * length) / 12);
+        ctx.globalAlpha = (0.12 + 0.86 * (j / 11)) * style.alpha;
+        ctx.beginPath();
+        ctx.moveTo(...pointOn(a, t0));
+        ctx.lineTo(...pointOn(a, t1));
+        ctx.stroke();
+      }
+      ctx.globalAlpha = style.alpha;
+      ctx.beginPath();
+      ctx.arc(...pointOn(a, p), style.head, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    state.arcs = active;
+
+    // Rings: where an attack starts and where it hits the server
+    const rings = [];
+    for (const r of state.impacts) {
+      if (state.paused) r.start += delta;
+      const t = (now - r.start) / r.duration;
+      if (t > 1) continue;
+      rings.push(r);
+      if (t < 0 || state.hidden.has(r.category)) continue;
+      ctx.globalAlpha = 0.8 * (1 - t);
+      ctx.strokeStyle = CATEGORIES[r.category].color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.r0 + (r.r1 - r.r0) * t, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    state.impacts = rings.slice(-120);
+
+    ctx.globalAlpha = 1;
+    drawServer();
+  }
+
+  function pointOn(a, t) {
+    const u = 1 - t;
+    return [u * u * a.sx + 2 * u * t * a.cx + t * t * a.tx, u * u * a.sy + 2 * u * t * a.cy + t * t * a.ty];
+  }
+
+  function drawServer() {
+    const [x, y] = serverPoint;
+    ctx.fillStyle = MAP.ocean;
+    ctx.strokeStyle = MAP.label;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(x, y, 5.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = MAP.label;
+    ctx.beginPath();
+    ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    const label = state.server.name;
+    const tw = ctx.measureText(label).width;
+    const lx = Math.min(width - tw - 12, x + 10);
+    const ly = y - 13;
+    ctx.fillStyle = '#101315';
+    ctx.fillRect(lx - 4, ly - 12, tw + 8, 17);
+    ctx.fillStyle = MAP.label;
+    ctx.fillText(label, lx, ly);
+  }
+
+  // ------------------------------------------------------------ Figures and tables
+
+  function updateFigures() {
+    tickRate();
+    const t = state.totals;
+    if (state.replay) {
+      el('rateLabel').textContent = 'Requests · last hour';
+      el('sparkLabel').textContent = 'Requests per hour in this period';
+      el('rate').textContent = fmt(replayLastHour());
+    } else {
+      const last10 = state.perSecond.slice(49, 59).reduce((a, b) => a + b, 0) / 10;
+      el('rateLabel').textContent = 'Requests / sec';
+      el('sparkLabel').textContent = 'Last 60 seconds';
+      el('rate').textContent = last10 < 10 ? last10.toFixed(1) : Math.round(last10);
+    }
+    el('total').textContent = fmt(t.total);
+    el('totalLabel').textContent = state.replay ? 'Total in replay' : 'Total today';
+    el('countriesWhen').textContent = state.replay ? 'in replay' : 'today';
+    el('attacks').textContent = fmt(t.byCategory.attack);
+    el('blocked').textContent = fmt(t.byCategory.blocked);
+    el('since').textContent = state.replay
+      ? 'Replay totals since ' + new Date(t.since).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+      : 'Totals since ' + new Date(t.since).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' });
+
+    renderRanking(el('countries'), Object.entries(t.byCountry));
+    // The log keeps 24 hours; the list counts the chosen period
+    const now = clock();
+    const keep = now - ATTACK_WINDOWS['24h'].ms;
+    if (state.attackLog.length && state.attackLog[0][0] < keep) state.attackLog = state.attackLog.filter(([ts]) => ts >= keep);
+    const cutoff = now - ATTACK_WINDOWS[state.attackWindow].ms;
+    const attackers = {};
+    for (const [ts, cc] of state.attackLog) if (cc && ts >= cutoff) attackers[cc] = (attackers[cc] || 0) + 1;
+    renderRanking(el('attackers'), Object.entries(attackers));
+    drawSparkline();
+  }
+
+  function renderRanking(list, entries) {
+    const top = entries.sort((a, b) => b[1] - a[1]).slice(0, 5);
+    if (!top.length) { list.innerHTML = '<li><span class="empty">No data yet</span></li>'; return; }
+    const max = top[0][1];
+    list.innerHTML = top.map(([cc, n]) =>
+      `<li><span class="cc">${esc(cc)}</span><span>${esc(countryName(cc))}</span>` +
+      `<span class="count">${fmt(n)}</span><span class="meter"><div></div></span></li>`
+    ).join('');
+    // Widths set through the DOM: the site's Content-Security-Policy blocks inline style attributes
+    list.querySelectorAll('.meter div').forEach((bar, i) => { bar.style.width = (top[i][1] / max) * 100 + '%'; });
+  }
+
+  function drawSparkline() {
+    const c = el('spark');
+    const w = c.clientWidth * dpr, h = c.clientHeight * dpr;
+    if (!w) return;
+    c.width = w;
+    c.height = h;
+    const g = c.getContext('2d');
+    if (state.replay) return drawReplayBars(g, w, h);
+    const data = state.perSecond.slice(0, 59);
+    const max = Math.max(4, ...data);
+    g.strokeStyle = '#8c989f';
+    g.lineWidth = 2 * dpr;
+    g.beginPath();
+    data.forEach((v, i) => {
+      const x = (i / (data.length - 1)) * w;
+      const y = h - 2 * dpr - (v / max) * (h - 6 * dpr);
+      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    });
+    g.stroke();
+  }
+
+  // Replay: one bar per hour; the part already played is drawn brighter
+  function drawReplayBars(g, w, h) {
+    const r = state.replay;
+    const max = Math.sqrt(Math.max(1, ...r.buckets));
+    const bw = w / r.buckets.length;
+    const played = (r.virtual - r.from) / (r.to - r.from);
+    g.fillStyle = '#8c989f';
+    r.buckets.forEach((v, i) => {
+      g.globalAlpha = (i + 1) / r.buckets.length <= played ? 1 : 0.3;
+      const bh = Math.max(1, (Math.sqrt(v) / max) * (h - 2));
+      g.fillRect(i * bw, h - bh, Math.max(1, bw - dpr), bh);
+    });
+    g.globalAlpha = 1;
+  }
+
+  function renderLog() {
+    if (!state.logDirty) return;
+    state.logDirty = false;
+    const rows = state.log.filter((r) => !state.hidden.has(r.category)).slice(-LOG_SIZE).reverse();
+    el('logcount').textContent = state.hidden.size ? 'Filtered' : `Latest ${rows.length}`;
+    el('logs').innerHTML = rows.map((r) =>
+      `<tr><td>${state.replay && state.replay.to - state.replay.from > DAY_MS
+        ? new Date(r.ts).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        : new Date(r.ts).toLocaleTimeString('en-GB')}</td>` +
+      `<td>${esc(r.city || countryName(r.cc))} <span class="muted">· ${esc(r.cc || '–')}</span></td>` +
+      `<td>${esc(r.ip)}</td><td>${esc(r.method)}</td><td>${esc(r.path)}</td>` +
+      `<td class="${r.category}"><i class="dot"></i>${r.status || '–'}<span class="label"> ${CATEGORIES[r.category].label}</span></td></tr>`
+    ).join('') || '<tr><td colspan="6">No requests yet</td></tr>';
+  }
+
+  // ------------------------------------------------------------ Data source
+
+  function setStatus(kind, text) {
+    const s = el('status');
+    s.className = 'status is-' + kind;
+    s.textContent = text;
+  }
+
+  function init(data) {
+    state.server = data.server;
+    el('serverName').textContent = data.server.name;
+    if (data.stats) state.totals = JSON.parse(JSON.stringify(data.stats));
+    resize();
+    const recent = data.recent || [];
+    if (data.attacks) {
+      state.attackLog = data.attacks.slice();
+    } else {
+      for (const r of recent) {
+        if (isHostile(r)) state.attackLog.push([r.ts, r.cc]);
+      }
+    }
+    state.log = recent.slice(-LOG_SIZE * 4);
+    state.logDirty = true;
+    recent.slice(-20).forEach((r, i) => setTimeout(() => addRequest(r, { count: false }), i * 80));
+    updateFigures();
+    renderLog();
+  }
+
+  // Polls api.php every few seconds; the cursor marks how far the log has been read.
+  // A missing login stops polling, other errors wait longer each time (3 s up to 5 min), and a
+  // tab in the background does not poll at all. This keeps failed logins from piling up on the
+  // web host, which may block the address after too many of them.
+  let retryMs = POLL_MS, hiddenSince = 0, wake = null;
+  const sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(); }; });
+
+  function loginExpired() {
+    state.stopped = true;
+    setStatus('offline', 'Signed out');
+    el('notice').hidden = false;
+    el('noticeText').textContent = 'The login is no longer valid, so the map has stopped asking the server for data. Reload the page to sign in again.';
+    const btn = el('geoipBtn');
+    btn.textContent = 'Reload';
+    btn.disabled = false;
+    btn.onclick = () => location.reload();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenSince = Date.now(); return; }
+    // Back after a longer break: load the current totals again instead of a large backlog
+    if (hiddenSince && Date.now() - hiddenSince > 60000 && !state.replay) {
+      resetView(Date.now());
+      state.cursor = null;
+    }
+    hiddenSince = 0;
+    if (wake) wake();
+  });
+
+  async function poll() {
+    while (!state.stopped) {
+      if (state.replay || document.hidden) { await sleep(state.replay ? 500 : 60000); continue; }
+      const cursor = state.cursor;
+      try {
+        const res = await fetch('api.php' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
+          { credentials: 'same-origin', cache: 'no-store' });
+        if (res.status === 401) { loginExpired(); return; }
+        if (!res.ok) throw new Error(res.status);
+        const data = await res.json();
+        retryMs = POLL_MS;
+        if (state.replay || state.cursor !== cursor) continue; // a replay started meanwhile
+        if (cursor && data.cursor.slice(0, 10) !== cursor.slice(0, 10)) {
+          // A new day began: load today's totals again so the figures start from zero
+          resetView(Date.now());
+          state.cursor = null;
+          continue;
+        }
+        const outdated = data.geoip.ok && data.geoip.ageDays > 45;
+        el('notice').hidden = data.geoip.ok && !outdated;
+        el('noticeText').textContent = outdated
+          ? `The location database is ${data.geoip.ageDays} days old. A new version is published every month.`
+          : 'The location database is missing, so requests cannot be placed on the map yet.';
+        if (!cursor) {
+          init({ server: data.server, stats: data.stats, recent: data.events, attacks: data.attacks });
+        } else {
+          const batch = data.events;
+          // Spread the batch over the polling interval so it does not arrive as one block
+          batch.forEach((r, i) => setTimeout(() => { if (!state.replay) addRequest(r); }, (i / batch.length) * POLL_MS));
+        }
+        state.cursor = data.cursor;
+        setStatus('live', 'Live');
+      } catch (err) {
+        retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+        setStatus('offline', 'Offline · retry in ' + (retryMs < 60000 ? Math.round(retryMs / 1000) + ' s' : Math.round(retryMs / 60000) + ' min'));
+        await sleep(retryMs);
+        continue;
+      }
+      await sleep(POLL_MS);
+    }
+  }
+
+  async function downloadGeoip() {
+    const btn = el('geoipBtn');
+    btn.disabled = true;
+    btn.textContent = 'Downloading, this takes a minute…';
+    try {
+      const res = await fetch('api.php?action=geoip', { method: 'POST', credentials: 'same-origin' });
+      const text = await res.text();
+      let data;
+      try { data = JSON.parse(text); } catch {
+        throw new Error(`Server answered with HTTP ${res.status}. The download may have hit the PHP time limit.`);
+      }
+      if (!data.ok) throw new Error(data.error);
+      location.reload();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Try again';
+      el('noticeText').textContent = 'Download failed: ' + err.message +
+        ' You can also upload the database by hand, see the setup guide.';
+    }
+  }
+
+  const demoAttacks = () => window.ArrivalsDemo.history(24, 2500)
+    .filter(isHostile).map((r) => [r.ts, r.cc]);
+
+  function startLocalDemo() {
+    const q = new URLSearchParams(location.search);
+    init({
+      server: { name: q.get('name') || 'web01', lat: Number(q.get('lat')) || 50.11, lon: Number(q.get('lon')) || 8.68 },
+      stats: { total: 0, byCategory: {}, byCountry: {}, since: Date.now() },
+      // Simulated attacks of the last 24 hours, so the attack sources are filled from the start
+      attacks: demoAttacks()
+    });
+    setStatus('demo', 'Demo');
+    el('footState').textContent = 'Simulated traffic · No server connected';
+    state.demo = true;
+    window.ArrivalsDemo.start((r) => {
+      if (!state.replay) addRequest({ ...r, ip: r.ip.replace(/\.\d+$/, '.x') });
+    });
+  }
+
+  // ------------------------------------------------------------ Replay
+  //
+  // A replay covers a period of up to 7 days. The server first sends an overview (stored days and
+  // requests per hour), then the requests one day at a time while the replay runs.
+
+  const DAY_MS = 86400000;
+  const HOUR_MS = 3600000;
+
+  function resetView(since) {
+    state.totals = { total: 0, byCategory: {}, byCountry: {}, since };
+    state.attackLog = [];
+    state.sources.clear();
+    state.arcs = [];
+    state.impacts = [];
+    state.log = [];
+    state.logDirty = true;
+    state.perSecond.fill(0);
+  }
+  async function fetchJson(url) {
+    const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    if (res.status === 401) { loginExpired(); throw new Error('Login required'); }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+
+  let demoDays = null;
+  const replaySource = {
+    async summary() {
+      if (!state.demo) return fetchJson('api.php?summary');
+      if (!demoDays) {
+        demoDays = new Map();
+        for (const e of window.ArrivalsDemo.history(24 * 7, 14000)) {
+          const d = new Date(e.ts);
+          const start = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+          const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+          if (!demoDays.has(date)) demoDays.set(date, { date, start, hours: new Array(25).fill(0), events: [] });
+          const day = demoDays.get(date);
+          day.hours[Math.floor((e.ts - start) / HOUR_MS)]++;
+          day.events.push({ ...e, ip: e.ip.replace(/\.\d+$/, '.x') });
+        }
+      }
+      const days = [...demoDays.values()].map(({ date, start, hours }) => ({ date, start, hours }));
+      return { days: days.sort((x, y) => x.start - y.start), now: Date.now() };
+    },
+    async day(date) {
+      if (!state.demo) return (await fetchJson('api.php?day=' + encodeURIComponent(date))).events;
+      return demoDays.get(date).events;
+    }
+  };
+
+  // Periods to choose from: the last 24 hours, 3 days, 7 days, and each stored day
+  function rangesFor(summary) {
+    const now = summary.now;
+    const first = summary.days.length ? summary.days[0].start : now - DAY_MS;
+    const ranges = [
+      { key: '24h', label: 'Last 24 hours', from: now - DAY_MS, to: now, speed: 720 },
+      { key: '3d', label: 'Last 3 days', from: now - 3 * DAY_MS, to: now, speed: 2880 },
+      { key: '7d', label: 'Last 7 days', from: now - 7 * DAY_MS, to: now, speed: 2880 }
+    ];
+    const days = summary.days.slice().reverse();
+    days.forEach((d, i) => {
+      const next = i > 0 ? days[i - 1].start : d.start + DAY_MS;
+      ranges.push({
+        key: 'day:' + d.date,
+        label: new Date(d.start).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }),
+        from: d.start, to: Math.min(next, now), speed: 720
+      });
+    });
+    // Nothing is stored before the first day, so a period never starts earlier
+    for (const r of ranges) r.from = Math.max(r.from, Math.min(first, r.to - HOUR_MS));
+    return ranges;
+  }
+
+  async function startReplay(key) {
+    const btn = el('replayBtn');
+    btn.disabled = true;
+    let summary;
+    try {
+      summary = await replaySource.summary();
+    } catch (err) {
+      btn.disabled = false;
+      setStatus('offline', 'Replay could not be loaded');
+      return;
+    }
+    const ranges = rangesFor(summary);
+    const range = ranges.find((r) => r.key === key) || ranges[0];
+
+    const select = el('replayRange');
+    select.innerHTML = ranges.map((r) => `<option value="${esc(r.key)}">${esc(r.label)}</option>`).join('');
+    select.value = range.key;
+    el('replaySpeed').value = String(range.speed);
+
+    // Days that overlap the period, and requests per hour for the timeline
+    const days = summary.days
+      .map((d, i, list) => ({ ...d, end: i + 1 < list.length ? list[i + 1].start : d.start + DAY_MS }))
+      .filter((d) => d.end > range.from && d.start < range.to)
+      .map((d) => ({ date: d.date, start: d.start, end: d.end, hours: d.hours, events: null, loading: null }));
+    const buckets = new Array(Math.max(1, Math.ceil((range.to - range.from) / HOUR_MS))).fill(0);
+    for (const d of days) {
+      d.hours.forEach((n, h) => {
+        const i = Math.floor((d.start + h * HOUR_MS - range.from) / HOUR_MS);
+        if (i >= 0 && i < buckets.length) buckets[i] += n;
+      });
+    }
+
+    if (state.replay) { clearInterval(state.replay.timer); clearTimeout(state.replay.timer); }
+    state.replay = {
+      range, days, buckets, from: range.from, to: range.to, virtual: range.from,
+      dayIdx: 0, index: 0, seeking: false,
+      speed: Number(el('replaySpeed').value), lastTick: performance.now()
+    };
+    resetView(range.from);
+    el('replayBar').hidden = false;
+    document.body.classList.add('replaying');
+    btn.hidden = true;
+    btn.disabled = false;
+    setStatus('replay', 'Replay');
+    loadDay(0);
+    loadDay(1);
+    state.replay.timer = setInterval(replayTick, 50);
+  }
+
+  // Loads one day of the replay once and keeps only the requests inside the period
+  function loadDay(i) {
+    const r = state.replay;
+    const day = r && r.days[i];
+    if (!day) return Promise.resolve();
+    if (!day.loading && !day.failed) {
+      // Two more attempts after a failure (2 s and 6 s later), then the replay stops at this day and
+      // says so, instead of showing the day as one without traffic
+      const attempt = (n) => replaySource.day(day.date).catch((err) => {
+        if (n >= 2 || state.stopped) throw err;
+        return new Promise((res) => setTimeout(res, n ? 6000 : 2000)).then(() => attempt(n + 1));
+      });
+      day.loading = attempt(0)
+        .then((events) => { day.events = events.filter((e) => e.ts >= r.from && e.ts <= r.to).sort((a, b) => a.ts - b.ts); })
+        .catch(() => { day.failed = true; day.loading = null; });
+    }
+    return day.loading || Promise.resolve();
+  }
+
+  // Jumps to a point in time: loads that day if needed and starts counting from there
+  async function seekReplay(t) {
+    const r = state.replay;
+    if (!r || !r.days.length) return;
+    r.seeking = true;
+    let i = r.days.findIndex((d) => t < d.end);
+    if (i < 0) i = r.days.length - 1;
+    await loadDay(i);
+    if (state.replay !== r) return;
+    if (!r.days[i].events) {
+      // The day could not be loaded: stop there, the replay bar offers to try again
+      r.dayIdx = i;
+      r.index = 0;
+      r.virtual = Math.max(r.days[i].start, r.from);
+      r.seeking = false;
+      return;
+    }
+    const events = r.days[i].events;
+    let lo = 0, hi = events.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (events[mid].ts < t) lo = mid + 1; else hi = mid;
+    }
+    r.dayIdx = i;
+    r.index = lo;
+    r.virtual = t;
+    r.lastTick = performance.now();
+    resetView(t);
+    loadDay(i + 1);
+    r.seeking = false;
+  }
+
+  function replayTick() {
+    const r = state.replay;
+    const now = performance.now();
+    const elapsed = now - r.lastTick;
+    r.lastTick = now;
+    if (r.seeking) { el('replayTime').textContent = 'Loading…'; drawTrack(); return; }
+
+    let waiting = false, failedDay = null;
+    let drawn = 0;
+    for (;;) {
+      const day = r.days[r.dayIdx];
+      if (!day) break;
+      if (!day.events) {
+        // This day is still loading (or failed): hold the clock at its start until it is there
+        if (day.failed) { failedDay = day; waiting = true; break; }
+        loadDay(r.dayIdx);
+        r.virtual = Math.min(r.virtual, Math.max(day.start, r.from));
+        waiting = true;
+        break;
+      }
+      if (r.index >= day.events.length) {
+        if (r.virtual < day.end || r.dayIdx === r.days.length - 1) break;
+        r.dayIdx++;
+        r.index = 0;
+        loadDay(r.dayIdx);
+        loadDay(r.dayIdx + 1);
+        continue;
+      }
+      const e = day.events[r.index];
+      if (e.ts > r.virtual) break;
+      r.index++;
+      // At high speed every request is counted, but only some are drawn per tick
+      addRequest(e, { animate: drawn++ < 120 });
+    }
+    if (!state.paused && !waiting) r.virtual = Math.min(r.to, r.virtual + elapsed * r.speed);
+
+    el('replayRetry').hidden = !failedDay;
+    el('replayTime').textContent = failedDay
+      ? 'Could not load ' + new Date(failedDay.start).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
+      : waiting ? 'Loading…' : new Date(r.virtual)
+        .toLocaleString('en-GB', { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    el('replayTime').classList.toggle('blocked', !!failedDay);
+    el('replayLeft').textContent = formatLeft((r.to - r.virtual) / r.speed) + ' left';
+    drawTrack();
+
+    const last = r.days[r.days.length - 1];
+    const done = !last || (r.dayIdx === r.days.length - 1 && last.events && r.index >= last.events.length);
+    if (r.virtual >= r.to && done) {
+      clearInterval(r.timer);
+      el('replayTime').textContent = 'Finished';
+      r.timer = setTimeout(stopReplay, 3000);
+    }
+  }
+
+  // Timeline in the replay bar: requests per hour, the played part brighter, click to jump
+  function drawTrack() {
+    const r = state.replay;
+    const c = el('replayTrack');
+    const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+    if (!w || !h) return;
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const g = c.getContext('2d');
+    g.clearRect(0, 0, w, h);
+    // Square-root scale so quiet days stay visible next to a very busy one
+    const max = Math.sqrt(Math.max(1, ...r.buckets));
+    const bw = w / r.buckets.length;
+    const played = (r.virtual - r.from) / (r.to - r.from);
+    r.buckets.forEach((v, i) => {
+      g.fillStyle = (i + 1) / r.buckets.length <= played ? '#8c989f' : '#3a4046';
+      const bh = Math.max(dpr, (Math.sqrt(v) / max) * (h - 4 * dpr));
+      g.fillRect(i * bw, h - bh, Math.max(dpr, bw - (bw > 3 * dpr ? dpr : 0)), bh);
+    });
+    g.fillStyle = CATEGORIES.attack.color;
+    g.fillRect(Math.min(w - 2 * dpr, played * w), 0, 2 * dpr, h);
+  }
+
+  // Remaining real time of the replay, e.g. "1:45" or "2 h 10 min"
+  function formatLeft(ms) {
+    const sec = Math.max(0, Math.round(ms / 1000));
+    if (sec >= 3600) return `${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`;
+    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  }
+
+  function replayLastHour() {
+    const r = state.replay;
+    let count = 0;
+    for (let d = r.dayIdx; d >= Math.max(0, r.dayIdx - 1); d--) {
+      const events = r.days[d] && r.days[d].events;
+      if (!events) continue;
+      const from = d === r.dayIdx ? r.index - 1 : events.length - 1;
+      for (let i = from; i >= 0 && events[i].ts > r.virtual - HOUR_MS; i--) count += events[i].w || 1;
+    }
+    return count;
+  }
+
+  function stopReplay() {
+    if (!state.replay) return;
+    clearInterval(state.replay.timer);
+    clearTimeout(state.replay.timer);
+    state.replay = null;
+    el('replayBar').hidden = true;
+    document.body.classList.remove('replaying');
+    el('replayBtn').hidden = false;
+    el('replayBtn').disabled = false;
+    resetView(Date.now());
+    if (state.demo) {
+      state.attackLog = demoAttacks();
+      setStatus('demo', 'Demo');
+    } else {
+      state.cursor = null; // the next poll loads today's totals again
+      setStatus('live', 'Loading');
+    }
+    updateFigures();
+  }
+
+  // ------------------------------------------------------------ Controls
+
+  function bindControls() {
+    const pauseBtn = el('pauseBtn');
+    pauseBtn.onclick = () => {
+      state.paused = !state.paused;
+      pauseBtn.textContent = state.paused ? 'Resume' : 'Pause';
+    };
+    el('fullBtn').onclick = () => {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen().catch(() => {});
+    };
+    el('geoipBtn').onclick = downloadGeoip;
+    el('replayBtn').onclick = () => startReplay('24h');
+    el('replayRange').onchange = () => startReplay(el('replayRange').value);
+    el('replayTrack').addEventListener('click', (e) => {
+      const r = state.replay;
+      if (!r) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      seekReplay(r.from + ((e.clientX - rect.left) / rect.width) * (r.to - r.from));
+    });
+    el('replayStop').onclick = stopReplay;
+    el('replayRetry').onclick = () => {
+      const r = state.replay;
+      const day = r && r.days[r.dayIdx];
+      if (day) { day.failed = false; loadDay(r.dayIdx); }
+    };
+    el('replaySpeed').onchange = () => {
+      if (state.replay) state.replay.speed = Number(el('replaySpeed').value);
+    };
+    const windowSelect = el('attackWindow');
+    try { const w = localStorage.getItem('arrivals-attack-window'); if (ATTACK_WINDOWS[w]) state.attackWindow = w; } catch { /* storage unavailable */ }
+    windowSelect.value = state.attackWindow;
+    windowSelect.onchange = () => {
+      state.attackWindow = windowSelect.value;
+      try { localStorage.setItem('arrivals-attack-window', state.attackWindow); } catch { /* storage unavailable */ }
+      updateFigures();
+    };
+    el('zoomIn').onclick = () => zoomBy(1.5);
+    el('zoomOut').onclick = () => zoomBy(1 / 1.5);
+    el('zoomReset').onclick = () => { state.view = { k: 1, x: 0, y: 0 }; applyView(); };
+
+    // Drag to move the map, double-click to zoom in at that point. On touch screens two fingers
+    // pinch to zoom; one finger moves the map once it is zoomed in, otherwise it scrolls the page.
+    const pointers = new Map();
+    let pinch = null;
+    const local = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    const pinchInfo = () => {
+      const [a, b] = [...pointers.values()];
+      return { dist: Math.hypot(a[0] - b[0], a[1] - b[1]), mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] };
+    };
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      pointers.set(e.pointerId, local(e));
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+      if (pointers.size === 2) {
+        endDrag();
+        pinch = pinchInfo();
+        return;
+      }
+      state.drag = { x0: e.clientX, y0: e.clientY, dx: 0, dy: 0, touch: e.pointerType === 'touch', at: local(e) };
+      canvas.classList.add('dragging');
+      if (!state.drag.touch) el('tooltip').hidden = true;
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, local(e));
+      if (pinch && pointers.size === 2) {
+        // Collected and applied once per frame, like scrolling
+        if (!pinch.pending) {
+          pinch.pending = true;
+          requestAnimationFrame(() => {
+            if (!pinch) return;
+            const now = pinchInfo();
+            state.view.x += now.mid[0] - pinch.mid[0];
+            state.view.y += now.mid[1] - pinch.mid[1];
+            zoomBy(pinch.dist > 0 ? now.dist / pinch.dist : 1, now.mid);
+            pinch = now;
+          });
+        }
+        return;
+      }
+      if (!state.drag) return;
+      state.drag.dx = e.clientX - state.drag.x0;
+      state.drag.dy = e.clientY - state.drag.y0;
+    });
+    function endDrag() {
+      const d = state.drag;
+      if (!d) return;
+      state.drag = null;
+      canvas.classList.remove('dragging');
+      if (Math.abs(d.dx) + Math.abs(d.dy) < 6) {
+        if (d.touch) showTip(d.at, 24); // a tap shows the details of the nearest location
+        return;
+      }
+      state.view.x += d.dx;
+      state.view.y += d.dy;
+      applyView(true);
+    }
+    const lift = (e) => {
+      pointers.delete(e.pointerId);
+      if (pinch) { if (pointers.size < 2) pinch = null; return; }
+      endDrag();
+    };
+    canvas.addEventListener('pointerup', lift);
+    canvas.addEventListener('pointercancel', (e) => { if (state.drag) state.drag.dx = state.drag.dy = 0, state.drag.touch = false; lift(e); });
+    canvas.addEventListener('dblclick', (e) => zoomBy(1.5, local(e)));
+    // Dashboard or kiosk view; ?kiosk in the address wins over the remembered choice
+    const setMode = (mode) => {
+      document.body.classList.toggle('kiosk', mode === 'kiosk');
+      el('modeDashboard').setAttribute('aria-pressed', String(mode !== 'kiosk'));
+      el('modeKiosk').setAttribute('aria-pressed', String(mode === 'kiosk'));
+      try { localStorage.setItem('arrivals-mode', mode); } catch { /* storage unavailable */ }
+      requestAnimationFrame(resize);
+    };
+    el('modeDashboard').onclick = () => setMode('dashboard');
+    el('modeKiosk').onclick = () => setMode('kiosk');
+    let saved = null;
+    try { saved = localStorage.getItem('arrivals-mode'); } catch { /* storage unavailable */ }
+    if (new URLSearchParams(location.search).has('kiosk')) saved = 'kiosk';
+    if (saved === 'kiosk') setMode('kiosk');
+
+    // Scroll to zoom at the pointer; steps are collected and applied once per frame
+    let wheelFactor = 1, wheelAt = null, wheelPending = false;
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      wheelAt = [e.clientX - rect.left, e.clientY - rect.top];
+      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+      wheelFactor *= Math.exp(-delta * 0.0012);
+      if (!wheelPending) {
+        wheelPending = true;
+        requestAnimationFrame(() => {
+          wheelPending = false;
+          const f = wheelFactor;
+          wheelFactor = 1;
+          if (Math.abs(f - 1) > 0.001) zoomBy(f, wheelAt);
+        });
+      }
+    }, { passive: false });
+
+    el('legend').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const key = btn.dataset.key;
+      state.hidden.has(key) ? state.hidden.delete(key) : state.hidden.add(key);
+      btn.setAttribute('aria-pressed', String(!state.hidden.has(key)));
+      state.logDirty = true;
+      renderLog();
+    });
+
+    let resizeTimer;
+    window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resize, 150); });
+
+    const tip = el('tooltip');
+    function showTip([x, y], radius) {
+      let best = null, bestDist = radius;
+      for (const s of state.sources.values()) {
+        const d = Math.hypot(s.x - x, s.y - y);
+        if (d < bestDist) { bestDist = d; best = s; }
+      }
+      tip.hidden = !best;
+      if (!best) return;
+      tip.innerHTML = `<b>${esc(best.place || 'Unknown')}</b><br>${fmt(best.count)} request${best.count === 1 ? '' : 's'}` +
+        `<br><span class="blocked">${fmt(best.blocked)} attacks or blocked</span>`;
+      tip.style.left = Math.max(4, Math.min(width - 190, x + 12)) + 'px';
+      tip.style.top = Math.max(4, Math.min(height - 80, y + 12)) + 'px';
+    }
+    canvas.addEventListener('mousemove', (e) => { if (!state.drag) showTip(local(e), 10); });
+    canvas.addEventListener('mouseleave', () => { tip.hidden = true; });
+  }
+
+  // ------------------------------------------------------------ Helpers
+
+  function fmt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ------------------------------------------------------------ Start
+
+  bindControls();
+  resize();
+  requestAnimationFrame(frame);
+  setInterval(() => { el('clock').textContent = new Date().toLocaleTimeString('en-GB'); }, 1000);
+  setInterval(updateFigures, 1000);
+  setInterval(renderLog, 300);
+
+  const demo = window.ARRIVALS_DEMO || new URLSearchParams(location.search).has('demo');
+  demo ? startLocalDemo() : poll();
+})();
