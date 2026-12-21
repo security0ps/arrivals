@@ -14,9 +14,9 @@ jobs:
         with:
           persist-credentials: false
       - name: PHP syntax
-        run: find web tests -name '*.php' -print0 | xargs -0 -n1 php -l
+        run: find web tests docs -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: JavaScript syntax
-        run: for f in ui/js/app.js ui/js/demo.js web/beacon.js; do node --check "$f"; done
+        run: for f in ui/js/*.js ui/vendor/*.js web/beacon.js; do node --check "$f"; done
       - name: Build and check package
         run: scripts/build-web.sh 0.0.0-ci && scripts/verify-package.sh dist/arrivals-web-0.0.0-ci.zip && scripts/build-demo.sh
       - name: Security tests

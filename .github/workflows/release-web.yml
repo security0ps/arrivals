@@ -1,32 +1,58 @@
-# Push a tag like web-v1.11.0 to publish a release with the ready-to-upload ZIP.
-# Nothing is published automatically otherwise.
-name: Release web edition
+name: Prepare Web release draft
 on:
+  workflow_dispatch:
   push:
-    tags: ['web-v*']
+    branches: [main]
+    paths: ['docs/releases/web-v*.md']
 permissions:
   contents: read
+concurrency:
+  group: web-release-draft
+  cancel-in-progress: false
 jobs:
-  release:
+  draft:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # only this job, only to create the release
+      contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build
-        run: scripts/build-web.sh "${GITHUB_REF_NAME#web-v}"
-      - name: Check package and tests
+      - name: Check version, notes and syntax
         run: |
-          scripts/verify-package.sh "dist/arrivals-web-${GITHUB_REF_NAME#web-v}.zip"
+          set -euo pipefail
+          version=$(cat web/VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -s "docs/releases/web-v$version.md"
+          grep -Eq '^Copyright .* security0ps$' LICENSE
+          find web tests docs -name '*.php' -print0 | xargs -0 -n1 php -l
+          for file in ui/js/*.js ui/vendor/*.js web/beacon.js; do node --check "$file"; done
+      - name: Run tests and build clean packages
+        run: |
+          set -euo pipefail
           tests/run.sh
-      - name: Checksum
-        run: cd dist && sha256sum "arrivals-web-${GITHUB_REF_NAME#web-v}.zip" > "arrivals-web-${GITHUB_REF_NAME#web-v}.zip.sha256"
-      - name: Create release
+          scripts/build-demo.sh
+          scripts/build-web.sh
+          zip="arrivals-web-$(cat web/VERSION).zip"
+          scripts/verify-package.sh "dist/$zip"
+          (cd dist && sha256sum "$zip" > "$zip.sha256" && sha256sum -c "$zip.sha256")
+      - name: Prepare an unpublished release for review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#web-v}"
-          gh release create "$GITHUB_REF_NAME" "dist/arrivals-web-$version.zip" "dist/arrivals-web-$version.zip.sha256" \
-            --title "Arrivals Web $version" --generate-notes
+          set -euo pipefail
+          version=$(cat web/VERSION)
+          tag="web-v$version"
+          zip="dist/arrivals-web-$version.zip"
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fqx "$tag" <<<"$existing"; then
+            echo "A release or draft already exists for $tag. Leaving it unchanged."
+            exit 0
+          fi
+          tag_ref=$(git ls-remote --tags origin "refs/tags/$tag")
+          test -z "$tag_ref"
+          gh release create "$tag" "$zip" "$zip.sha256" --draft --target "$GITHUB_SHA" \
+            --title "Arrivals Web $version" --notes-file "docs/releases/$tag.md"
+          gh release view "$tag" --json isDraft,assets,targetCommitish --jq \
+            '{draft:.isDraft, target:.targetCommitish, files:[.assets[] | {name,size,digest}]}'

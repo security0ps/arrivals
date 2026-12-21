@@ -6,7 +6,9 @@ Arrivals has two editions: Web (lean, for any PHP webhosting) and Server (planne
 
 ### 1.12.0 – 2026-12-20
 
-Hardening after a third review (Codex). Changes behaviour for local testing, hence the new minor version.
+This version changes local HTTP testing and updates the distribution packages.
+
+- Web and demo packages include the project license and third-party notices. The dashboard and API are unchanged from the earlier 1.12.0 build. Use the checksum distributed with the new ZIP.
 
 - Failed-login counters fail closed: if `data/auth.json` cannot be read or written (folder not writable, disk full, damaged file), the password login and the read key answer `503` with `no-store` instead of allowing unlimited guesses. The reason goes to the server's error log only. Writes go through a temporary file, so a failed write keeps the previous state; a damaged file is kept and can be deleted to reset. Counters are only written when they change
 - HTTPS: plain HTTP for local tests now needs `'dev_mode' => true` (default off) and a loopback client. The Host header no longer counts as proof of a local client, and behind a host's proxy where every request seems to come from 127.0.0.1 HTTPS stays enforced

@@ -6,6 +6,8 @@ out=dist/demo
 rm -rf "$out"
 mkdir -p "$out"
 cp -R ui/. "$out/"
+cp LICENSE "$out/LICENSE.txt"
+cp THIRD_PARTY.md "$out/THIRD_PARTY.md"
 echo 'window.ARRIVALS_DEMO = true;' > "$out/js/demo-mode.js"
 sed -e 's#<title>Arrivals</title>#<title>Arrivals demo</title>#' \
     -e 's#<script src="js/demo.js"></script>#<script src="js/demo.js"></script> <script src="js/demo-mode.js"></script>#' \

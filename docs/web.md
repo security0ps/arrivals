@@ -127,7 +127,7 @@ One line of JSON per request in `data/events-YYYY-MM-DD.jsonl`:
 | `c` | `ok`, `client`, `attack`, `blocked` (401/403/410/429) or `error` (5xx) |
 | `x` | `1` if the request looked like an attack, whatever the answer was |
 
-Error pages are recorded at most `max_errors_per_minute` times (default 60) per IP and minute, so a scanner run cannot fill the disk. Files older than `retention_days` (default 7) are deleted.
+Error pages are recorded at most `max_errors_per_minute` times (default 60) per IP and minute, which reduces repeated entries from the same source. Monitor disk usage separately. Files older than `retention_days` (default 7) are deleted.
 
 ## API
 
@@ -157,7 +157,7 @@ Day files are read line by line and never loaded as a whole.
 
 ## Troubleshooting
 
-- **"Too many failed logins" (429):** wait 15 minutes, or delete `data/auth.json` via SFTP/FTP.
+- **"Too many failed logins" (429):** wait 15 minutes, or delete `data/auth.json` via SFTP or FTPS.
 - **"Arrivals is temporarily unavailable" (503) at the login:** Arrivals cannot keep its count of failed logins, so it refuses all logins instead of allowing unlimited guesses. The reason is in the server's error log (lines starting with `Arrivals:`). Usually the data folder is not writable for PHP or the disk is full; if `data/auth.json` is damaged, delete it.
 - **Plain HTTP is redirected also on your own computer:** since 1.12 the exception for local tests needs `'dev_mode' => true` in `config.php`. Never set it on a real server.
 - **The map redirects to HTTPS and fails:** your site has no certificate yet. Enable HTTPS at your host (recommended) or set `'require_https' => false`.

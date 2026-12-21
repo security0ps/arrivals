@@ -10,6 +10,8 @@ rm -rf "$out" "dist/arrivals-web-$version.zip"
 mkdir -p "$out"
 cp -R web/. "$out/"
 cp -R ui/. "$out/"
+cp LICENSE "$out/LICENSE.txt"
+cp THIRD_PARTY.md "$out/THIRD_PARTY.md"
 rm -f "$out/VERSION" "$out/lib/config.php"
 find "$out/data" -type f ! -name .htaccess -delete
 find "$out" -name .DS_Store -delete

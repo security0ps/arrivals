@@ -3,13 +3,21 @@
 # Usage: scripts/verify-package.sh dist/arrivals-web-<version>.zip
 set -eu
 zip="$1"
+root=$(cd "$(dirname "$0")/.." && pwd)
 list=$(unzip -Z1 "$zip")
 fail=0
 
-for f in arrivals/index.php arrivals/api.php arrivals/hit.php arrivals/beacon.js arrivals/app.html \
+for f in arrivals/LICENSE.txt arrivals/THIRD_PARTY.md arrivals/lib/MaxMind/LICENSE arrivals/vendor/d3-array-LICENSE.txt arrivals/vendor/d3-geo-LICENSE.txt \
+         arrivals/index.php arrivals/api.php arrivals/hit.php arrivals/beacon.js arrivals/app.html \
          arrivals/.htaccess arrivals/lib/.htaccess arrivals/data/.htaccess arrivals/lib/arrivals.php \
          arrivals/lib/config.example.php arrivals/js/app.js arrivals/js/copy.js arrivals/brand/favicon.svg; do
-  echo "$list" | grep -qx "$f" || { echo "missing: $f"; fail=1; }
+  echo "$list" | grep -Fqx "$f" || { echo "missing: $f"; fail=1; }
+done
+
+# Compare notices to their original files, including the complete permission text.
+for pair in LICENSE:LICENSE.txt THIRD_PARTY.md:THIRD_PARTY.md web/lib/MaxMind/LICENSE:lib/MaxMind/LICENSE \
+            ui/vendor/d3-array-LICENSE.txt:vendor/d3-array-LICENSE.txt ui/vendor/d3-geo-LICENSE.txt:vendor/d3-geo-LICENSE.txt; do
+  unzip -p "$zip" "arrivals/${pair#*:}" | cmp -s - "$root/${pair%:*}" || { echo "notice mismatch: ${pair#*:}"; fail=1; }
 done
 
 # Private settings, recorded data and system files must never be shipped

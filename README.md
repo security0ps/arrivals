@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-**A live map of who is knocking on your website.** Every request travels as an arc from where it came from to your server, coloured by what happened to it. You see which page was opened, from which city, and which scanners are probing for `/.env` or `/wp-login.php` – as it happens.
+**A live map of incoming website traffic.** Arrivals draws each reported page view or configured HTTP error as an arc from an estimated location to your server. See which pages visitors open and spot unusual requests in the log.
 
 Arrivals runs on ordinary PHP webhosting. No SSH, no Node.js, no database, no Docker.
 
@@ -112,10 +112,10 @@ Error pages only show requests that fail. To see your normal visitors and **whic
 ## Updating
 
 1. Download the new ZIP from [Releases](../../releases) and unpack it.
-2. Upload the `arrivals` folder over the old one and replace all files.
+2. Back up your settings and data. Merge the new files into the existing folder using SFTP or FTPS. Keep your local configuration and history.
 3. Reload the map. Scripts carry the version in their address, so the browser loads the new ones by itself.
 
-The download never contains `lib/config.php` or anything in `data/`, so your password and history stay.
+The ZIP omits `lib/config.php` and includes only `.htaccess` inside `data/`. Avoid sync options that delete files missing from the ZIP.
 
 ## Using the map
 
@@ -152,10 +152,10 @@ On static sites, files are served without PHP, so Arrivals sees error pages (alw
 Browsers ask for it automatically. If your site has no favicon, each visit creates a 404. Add a `favicon.ico` to the root of your website.
 
 **What if I forget the password?**
-Remove the `password_hash` line from `lib/config.php` via SFTP/FTP; `/arrivals/` then shows the form again to create a new one.
+Remove the `password_hash` line from `lib/config.php` via SFTP or FTPS. `/arrivals/` then shows the form again to create a new one.
 
 **I locked myself out.**
-After 10 wrong passwords Arrivals blocks that address for 15 minutes. Wait, or delete `data/auth.json` via SFTP/FTP.
+After 10 wrong passwords Arrivals blocks that address for 15 minutes. Wait, or delete `data/auth.json` via SFTP or FTPS.
 
 **My site has a Content-Security-Policy.**
 `beacon.js` only needs `script-src 'self'` and `connect-src 'self'`, which most policies already allow.
@@ -164,7 +164,7 @@ After 10 wrong passwords Arrivals blocks that address for 15 minutes. Wait, or d
 Then the server sees Cloudflare's addresses instead of your visitors', and the map shows Cloudflare locations. Arrivals Web does not read `CF-Connecting-IP` yet.
 
 **How much data is stored?**
-One line per request, deleted after 7 days. Error pages are recorded at most 60 times per IP and minute, so a scanner cannot fill your disk.
+One line per request, deleted after 7 days. Error pages are recorded at most 60 times per IP and minute, so repeated requests from the same source produce fewer log entries. Monitor available disk space.
 
 **Is the map public?**
 No. `/arrivals/` asks for the password you set; `lib/` and `data/` are blocked for everyone.
@@ -192,7 +192,7 @@ scripts/   build-web.sh, build-demo.sh
 - `scripts/build-web.sh` builds `dist/arrivals/` and the release ZIP; `scripts/build-demo.sh` builds a demo with sample data
 - Try it without a server: `scripts/build-demo.sh && php -S 127.0.0.1:8080 -t dist/demo`
 - Security tests: `tests/run.sh` (needs only PHP 8); package check: `scripts/verify-package.sh dist/arrivals-web-<version>.zip`
-- Release: push a tag like `web-v1.11.0`, GitHub Actions attaches the ZIP
+- For maintainers, set `web/VERSION` and add matching notes under `docs/releases/web-v<version>.md`. A push of the notes to `main` prepares a GitHub release draft with the tested ZIP and its checksum. Review the draft and publish it manually.
 - Local test of the web edition: [docs/web.md](docs/web.md#local-testing)
 - Logo and colours: [docs/brand.md](docs/brand.md)
 
