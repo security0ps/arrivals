@@ -1,30 +1,24 @@
-name: Withdraw superseded Web 1.12.0 release
+name: Remove five obsolete runs linked to superseded history
 on:
   push:
     branches: [main]
     paths: ['.github/workflows/withdraw-web.yml']
 permissions:
-  contents: write
+  actions: write
 jobs:
-  withdraw:
-    if: github.repository == 'security0ps/arrivals' && github.event.before == '4ee20712e41d3cf1ff5fcdbd4bdc53441e5e556e283066a9d62f0285a47614cb'
+  privacy:
+    if: github.repository == 'security0ps/arrivals' && github.event.before == '79eb486201d1fdd68cd5a1d999adf76ae3726b61a3bd532e60fd9bdcdd8816f8'
     runs-on: ubuntu-latest
     steps:
-      - name: Retire only the previous 1.12.0 publication and its old tag
+      - name: Remove only the five approved completed runs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          tag=web-v1.12.0
-          id=$(gh api "$repo/releases?per_page=100" --jq '.[] | select(.tag_name=="web-v1.12.0") | .id')
-          if [[ -n "$id" ]]; then
-            [[ "$id" == 491709213 ]] || exit 1
-            gh api --method DELETE "$repo/releases/491709213"
-          fi
-          sha=$(gh api "$repo/git/matching-refs/tags/$tag" --jq '.[] | select(.ref=="refs/tags/web-v1.12.0") | .object.sha')
-          if [[ -n "$sha" ]]; then
-            # Refuse to remove any replacement tag.
-            [[ $(printf %s "$sha" | sha256sum | cut -d' ' -f1) == 58ee7898180793826aaa25e8f393c44fe729110704e059a708c8ac3801b93946 ]] || exit 1
-            gh api --method DELETE "$repo/git/refs/tags/$tag"
-          fi
+          for id in 50878128489 50877836765 50877836745 50653148279 50652990130; do
+            endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$id"
+            status=$(gh api "$endpoint" --jq .status)
+            [[ "$status" == completed ]]
+            gh api --method DELETE "$endpoint"
+            echo "Removed run $id"
+          done
