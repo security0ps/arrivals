@@ -14,9 +14,11 @@ port=$((20000 + $$ % 20000))
 ext=$((port + 1))
 # Both servers listen on the loopback address only, never on the local network.
 # The second one pretends every request comes from outside, for the HTTPS tests.
-php -S 127.0.0.1:$port -t "$site" docs/router.php >/dev/null 2>&1 &
+# The tests replace config.php between requests, sometimes within the same second.
+# Each server must read the current fixture even when the runner enables CLI OPcache.
+php -d opcache.enable_cli=0 -d opcache.enable=0 -S 127.0.0.1:$port -t "$site" docs/router.php >/dev/null 2>&1 &
 pid=$!
-php -S 127.0.0.1:$ext -t "$site" tests/external-router.php >/dev/null 2>&1 &
+php -d opcache.enable_cli=0 -d opcache.enable=0 -S 127.0.0.1:$ext -t "$site" tests/external-router.php >/dev/null 2>&1 &
 pid="$pid $!"
 sleep 1
 php tests/security.php "$site" "http://127.0.0.1:$port" "http://127.0.0.1:$ext"
