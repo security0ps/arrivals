@@ -6,6 +6,7 @@ zip="$1"
 root=$(cd "$(dirname "$0")/.." && pwd)
 list=$(unzip -Z1 "$zip")
 fail=0
+grep -Eq '^Copyright [(]c[)] [0-9]{4} security0ps$' "$root/LICENSE" || { echo "unexpected project attribution"; fail=1; }
 
 for f in arrivals/LICENSE.txt arrivals/THIRD_PARTY.md arrivals/lib/MaxMind/LICENSE arrivals/vendor/d3-array-LICENSE.txt arrivals/vendor/d3-geo-LICENSE.txt \
          arrivals/index.php arrivals/api.php arrivals/hit.php arrivals/beacon.js arrivals/app.html \

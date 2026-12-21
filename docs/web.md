@@ -135,8 +135,8 @@ All calls require the login, or the read key for Arrivals Server (see below).
 
 | Call | Returns |
 |---|---|
-| `GET api.php?info` | edition, version, retention and what this instance offers |
-| `GET api.php` | today's totals, the last 200 requests, attack sources of the last 24 hours, a cursor |
+| `GET api.php?info` | edition, version, retention, storage used and what this instance offers |
+| `GET api.php` | today's totals, top 100 requested and suspicious paths, storage used, the last 1,000 requests, attack sources of the last 24 hours, a cursor |
 | `GET api.php?cursor=YYYY-MM-DD:offset` | requests since the cursor and a new cursor |
 | `GET api.php?summary` | stored days with requests per hour |
 | `GET api.php?day=YYYY-MM-DD` | all requests of one day; above 15,000, normal requests are sampled and carry a weight `w` |
@@ -175,7 +175,7 @@ Day files are read line by line and never loaded as a whole.
 
 ## Tests
 
-`tests/run.sh` builds the package, installs it in a temporary folder, starts PHP's built-in server and runs `tests/security.php` (login, lockout, locked setup, headers, blocked files, cross-site protection, privacy, rate limit, retention, HTTPS, data folder) and `tests/unit.php` (path redaction, HTTPS detection). It needs only PHP 8 and runs in CI on every push.
+`tests/run.sh` builds the package, installs it in a temporary folder, starts PHP's built-in server and runs `tests/security.php` (login, lockout, locked setup, headers, blocked files, cross-site protection, privacy, rate limit, retention, HTTPS, data folder, top paths, search history and storage totals) and `tests/unit.php` (path redaction, HTTPS detection). It needs only PHP 8 and runs in CI on every push.
 
 Limit: the built-in server does not read `.htaccess`; `docs/router.php` imitates its rules. Check the Apache side once on a real host (`/arrivals/lib/config.php` and `/arrivals/data/` must answer 403).
 

@@ -11,7 +11,9 @@
   };
   const MAP = { ocean: '#0d0f11', grid: '#171b1e', land: '#20262a', border: '#353c40', texture: '#30373b', label: '#e2e7e9' };
   const MAX_ARCS = 400;
-  const LOG_SIZE = 40;
+  const LOG_SIZE = 40;          // rows shown without a filter
+  const LOG_FILTERED = 150;     // rows shown while filtering or searching
+  const LOG_KEEP = 2000;        // requests kept in the browser for search and filters
   // Periods for the attack sources list; the choice is remembered in the browser
   const ATTACK_WINDOWS = {
     '15m': { ms: 15 * 60 * 1000, label: 'last 15 min' },
@@ -54,8 +56,60 @@
     cursor: null,
     demo: false,
     replay: null,
-    attackWindow: '24h'
+    attackWindow: '24h',
+    // Filters: country (from the map or the lists), exact path (from the lists), search text;
+    // the status filter is state.hidden
+    filter: { cc: '', path: '', q: '' },
+    paths: { requested: new Map(), suspicious: new Map() },
+    pathKind: 'requested',
+    storage: null
   };
+
+  // ------------------------------------------------------------ Filters
+  //
+  // One filter for the log, the map and the lists: status (legend), country and search text.
+
+  const filtering = () => !!(state.filter.cc || state.filter.path || state.filter.q || state.hidden.size);
+
+  function matches(req) {
+    if (state.hidden.has(req.category)) return false;
+    if (state.filter.cc && req.cc !== state.filter.cc) return false;
+    if (state.filter.path && req.path !== state.filter.path) return false;
+    const q = state.filter.q;
+    if (!q) return true;
+    if (!req._text) {
+      req._text = [req.path, req.ip, req.city, req.cc, countryName(req.cc), req.method, req.status,
+        CATEGORIES[req.category] && CATEGORIES[req.category].label].join(' ').toLowerCase();
+    }
+    return req._text.includes(q);
+  }
+
+  function setFilter(change) {
+    Object.assign(state.filter, change);
+    if (change.all) {
+      state.filter = { cc: '', path: '', q: '' };
+      state.hidden.clear();
+      document.querySelectorAll('#legend button').forEach((b) => b.setAttribute('aria-pressed', 'true'));
+    }
+    el('search').value = state.filter.q;
+    const chip = el('ccChip');
+    chip.hidden = !state.filter.cc;
+    chip.textContent = state.filter.cc ? countryName(state.filter.cc) + ' ×' : '';
+    const pathChip = el('pathChip');
+    pathChip.hidden = !state.filter.path;
+    pathChip.textContent = state.filter.path ? state.filter.path + ' ×' : '';
+    el('clearFilters').hidden = !filtering();
+    state.logDirty = true;
+    renderLog();
+  }
+
+  // Paths counted for the "Top paths" list: suspicious (attacks, blocked) or everything else
+  function countPath(req, w) {
+    if (!req.path) return;
+    const map = state.paths[isHostile(req) ? 'suspicious' : 'requested'];
+    map.set(req.path, (map.get(req.path) || 0) + w);
+    if (map.size > 20000) for (const [k, n] of map) if (n <= 1) map.delete(k);
+  }
 
   // Current time of the view: the replay clock during a replay, otherwise now
   const clock = () => (state.replay ? state.replay.virtual : Date.now());
@@ -186,20 +240,21 @@
       t.byCategory[req.category] = (t.byCategory[req.category] || 0) + w;
       if (req.cc) t.byCountry[req.cc] = (t.byCountry[req.cc] || 0) + w;
       if (isHostile(req)) state.attackLog.push([req.ts, req.cc]);
+      countPath(req, w);
       tickRate();
       state.perSecond[59] += w;
       state.log.push(req);
-      if (state.log.length > 200) state.log.splice(0, 100);
+      if (state.log.length > LOG_KEEP * 1.5) state.log.splice(0, state.log.length - LOG_KEEP);
       state.logDirty = true;
     }
-    if (!animate || !projection || req.lat == null || state.hidden.has(req.category)) return;
+    if (!animate || !projection || req.lat == null || !matches(req)) return;
 
     const p = projection([req.lon, req.lat]);
     if (!p || !isFinite(p[0])) return;
 
     const key = Math.round(req.lon * 2) + ',' + Math.round(req.lat * 2);
     const src = state.sources.get(key) ||
-      { lon: req.lon, lat: req.lat, x: p[0], y: p[1], count: 0, blocked: 0, category: 'ok' };
+      { lon: req.lon, lat: req.lat, x: p[0], y: p[1], count: 0, blocked: 0, category: 'ok', cc: req.cc };
     src.count++;
     if (isHostile(req)) src.blocked++;
     src.last = performance.now();
@@ -219,11 +274,12 @@
       start: performance.now(),
       duration: 1700 + Math.random() * 1600,
       category: req.category,
-      hostile: isHostile(req)
+      hostile: isHostile(req),
+      req
     });
     if (state.arcs.length > MAX_ARCS) state.arcs.splice(0, state.arcs.length - MAX_ARCS);
     if (isHostile(req)) {
-      state.impacts.push({ x: sx, y: sy, start: performance.now(), duration: 700, r0: 2, r1: 9, category: req.category });
+      state.impacts.push({ x: sx, y: sy, start: performance.now(), duration: 700, r0: 2, r1: 9, category: req.category, req });
     }
   }
 
@@ -265,7 +321,7 @@
     for (const [key, s] of state.sources) {
       const age = (now - s.last) / SOURCE_FADE_MS;
       if (age > 1) { state.sources.delete(key); continue; }
-      if (state.hidden.has(s.category)) continue;
+      if (state.hidden.has(s.category) || (state.filter.cc && s.cc !== state.filter.cc)) continue;
       ctx.globalAlpha = 0.85 * (1 - age);
       ctx.fillStyle = CATEGORIES[s.category].color;
       ctx.beginPath();
@@ -281,13 +337,13 @@
       if (state.paused) a.start += delta;
       const p = (now - a.start) / a.duration;
       if (p > 1) {
-        if (a.hostile) {
-          state.impacts.push({ x: a.tx, y: a.ty, start: now, duration: 900, r0: 6, r1: 22, category: a.category });
+        if (a.hostile && matches(a.req)) {
+          state.impacts.push({ x: a.tx, y: a.ty, start: now, duration: 900, r0: 6, r1: 22, category: a.category, req: a.req });
         }
         continue;
       }
       active.push(a);
-      if (state.hidden.has(a.category)) continue;
+      if (!matches(a.req)) continue;
       const hostile = a.hostile;
       const style = hostile ? ARC_STYLE.hostile : a.category === 'ok' ? ARC_STYLE.normal : ARC_STYLE.notice;
       const color = CATEGORIES[a.category].color;
@@ -326,7 +382,7 @@
       const t = (now - r.start) / r.duration;
       if (t > 1) continue;
       rings.push(r);
-      if (t < 0 || state.hidden.has(r.category)) continue;
+      if (t < 0 || (r.req ? !matches(r.req) : state.hidden.has(r.category))) continue;
       ctx.globalAlpha = 0.8 * (1 - t);
       ctx.strokeStyle = CATEGORIES[r.category].color;
       ctx.lineWidth = 1.5;
@@ -395,6 +451,8 @@
       : 'Totals since ' + new Date(t.since).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' });
 
     renderRanking(el('countries'), Object.entries(t.byCountry));
+    renderPaths();
+    renderStorage();
     // The log keeps 24 hours; the list counts the chosen period
     const now = clock();
     const keep = now - ATTACK_WINDOWS['24h'].ms;
@@ -406,16 +464,44 @@
     drawSparkline();
   }
 
+  // Country lists; a click shows only that country
   function renderRanking(list, entries) {
     const top = entries.sort((a, b) => b[1] - a[1]).slice(0, 5);
     if (!top.length) { list.innerHTML = '<li><span class="empty">No data yet</span></li>'; return; }
     const max = top[0][1];
     list.innerHTML = top.map(([cc, n]) =>
-      `<li><span class="cc">${esc(cc)}</span><span>${esc(countryName(cc))}</span>` +
+      `<li data-cc="${esc(cc)}" tabindex="0" title="Show only ${esc(countryName(cc))}"${cc === state.filter.cc ? ' class="on"' : ''}>` +
+      `<span class="cc">${esc(cc)}</span><span>${esc(countryName(cc))}</span>` +
       `<span class="count">${fmt(n)}</span><span class="meter"><div></div></span></li>`
     ).join('');
     // Widths set through the DOM: the site's Content-Security-Policy blocks inline style attributes
     list.querySelectorAll('.meter div').forEach((bar, i) => { bar.style.width = (top[i][1] / max) * 100 + '%'; });
+  }
+
+  // Top paths today (or in the replay); a click searches the log for that path
+  function renderPaths() {
+    const list = el('paths');
+    const top = [...state.paths[state.pathKind]].sort((a, b) => b[1] - a[1]).slice(0, 6);
+    const key = state.pathKind + top.map(([p, n]) => p + n).join('|') + '\n' + state.filter.path;
+    if (list.dataset.key === key) return; // unchanged: keep the list, so a click is not lost
+    list.dataset.key = key;
+    list.classList.toggle('hostile', state.pathKind === 'suspicious');
+    if (!top.length) { list.innerHTML = '<li><span class="empty">No data yet</span></li>'; return; }
+    const max = top[0][1];
+    list.innerHTML = top.map(([path, n]) =>
+      `<li data-path="${esc(path)}" tabindex="0" title="Show only ${esc(path)}"${path === state.filter.path ? ' class="on"' : ''}>` +
+      `<span class="path">${esc(path)}</span><span class="count">${fmt(n)}</span><span class="meter"><div></div></span></li>`
+    ).join('');
+    list.querySelectorAll('.meter div').forEach((bar, i) => { bar.style.width = (top[i][1] / max) * 100 + '%'; });
+  }
+
+  function renderStorage() {
+    const s = state.storage;
+    const out = el('storage');
+    out.hidden = !s || !!state.demo;
+    if (out.hidden) return;
+    out.textContent = `Storage ${bytes(s.total)}: ${s.days} day${s.days === 1 ? '' : 's'} of requests` +
+      (s.geoip ? ` (${bytes(s.events)}), location database (${bytes(s.geoip)})` : '');
   }
 
   function drawSparkline() {
@@ -457,18 +543,22 @@
   function renderLog() {
     if (!state.logDirty) return;
     state.logDirty = false;
-    const rows = state.log.filter((r) => !state.hidden.has(r.category)).slice(-LOG_SIZE).reverse();
-    el('logcount').textContent = state.hidden.size ? 'Filtered' : `Latest ${rows.length}`;
+    const filtered = filtering();
+    const found = filtered ? state.log.filter(matches) : state.log;
+    const rows = found.slice(filtered ? -LOG_FILTERED : -LOG_SIZE).reverse();
+    el('logcount').textContent = filtered
+      ? `${fmt(found.length)} of the last ${fmt(state.log.length)}${found.length > rows.length ? ` · newest ${rows.length} shown` : ''}`
+      : `Latest ${rows.length}`;
     const days = !!state.replay && state.replay.to - state.replay.from > DAY_MS;
     document.querySelector('.log').classList.toggle('days', days); // wider time column for the weekday
     el('logs').innerHTML = rows.map((r) =>
       `<tr><td>${days
         ? new Date(r.ts).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
         : new Date(r.ts).toLocaleTimeString('en-GB')}</td>` +
-      `<td>${esc(r.city || countryName(r.cc))} <span class="muted">· ${esc(r.cc || '–')}</span></td>` +
-      `<td>${esc(r.ip)}</td><td>${esc(r.method)}</td><td>${esc(r.path)}</td>` +
+      `<td${r.cc ? ` data-cc="${esc(r.cc)}" class="pick" title="Show only ${esc(countryName(r.cc))}"` : ''}>${esc(r.city || countryName(r.cc))} <span class="muted">· ${esc(r.cc || '–')}</span></td>` +
+      `<td>${esc(r.ip)}</td><td>${esc(r.method)}</td><td data-path="${esc(r.path)}" class="pick" title="Show only this path">${esc(r.path)}</td>` +
       `<td class="${r.category}"><i class="dot"></i>${r.status || '–'}<span class="label"> ${CATEGORIES[r.category].label}</span></td></tr>`
-    ).join('') || '<tr><td colspan="6">No requests yet</td></tr>';
+    ).join('') || `<tr><td colspan="6">${filtered && state.log.length ? 'No request matches the filter' : 'No requests yet'}</td></tr>`;
   }
 
   // ------------------------------------------------------------ Data source
@@ -483,6 +573,11 @@
     state.server = data.server;
     el('serverName').textContent = data.server.name;
     if (data.stats) state.totals = JSON.parse(JSON.stringify(data.stats));
+    if (data.paths) {
+      state.paths.requested = new Map(data.paths.requested || []);
+      state.paths.suspicious = new Map(data.paths.suspicious || []);
+    }
+    if (data.storage) state.storage = data.storage;
     resize();
     const recent = data.recent || [];
     if (data.attacks) {
@@ -492,7 +587,7 @@
         if (isHostile(r)) state.attackLog.push([r.ts, r.cc]);
       }
     }
-    state.log = recent.slice(-LOG_SIZE * 4);
+    state.log = recent.slice(-LOG_KEEP);
     state.logDirty = true;
     recent.slice(-20).forEach((r, i) => setTimeout(() => addRequest(r, { count: false }), i * 80));
     updateFigures();
@@ -559,7 +654,7 @@
           ? `The location database is ${data.geoip.ageDays} days old. A new version is published every month.`
           : 'The location database is missing, so requests cannot be placed on the map yet.';
         if (!cursor) {
-          init({ server: data.server, stats: data.stats, recent: data.events, attacks: data.attacks });
+          init({ server: data.server, stats: data.stats, recent: data.events, attacks: data.attacks, paths: data.paths, storage: data.storage });
           showHashNotice(data.passwordHashLine);
           showHints(data.securityHints);
         } else {
@@ -684,6 +779,7 @@
     state.impacts = [];
     state.log = [];
     state.logDirty = true;
+    state.paths = { requested: new Map(), suspicious: new Map() };
     state.perSecond.fill(0);
   }
   async function fetchJson(url) {
@@ -741,7 +837,11 @@
     return ranges;
   }
 
-  async function startReplay(key) {
+  // Speed for a period of this length: about two minutes per day
+  const speedFor = (ms) => (ms <= 3 * HOUR_MS ? 60 : ms <= 8 * HOUR_MS ? 300 : ms <= 1.5 * DAY_MS ? 720 : 2880);
+  const shortTime = (t) => new Date(t).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+
+  async function startReplay(key, custom) {
     const btn = el('replayBtn');
     btn.disabled = true;
     let summary;
@@ -753,7 +853,9 @@
       return;
     }
     const ranges = rangesFor(summary);
-    const range = ranges.find((r) => r.key === key) || ranges[0];
+    if (custom) state.customRange = { key: 'sel', label: 'Marked: ' + shortTime(custom.from) + ' – ' + shortTime(custom.to), ...custom, speed: speedFor(custom.to - custom.from) };
+    if (state.customRange) ranges.unshift(state.customRange);
+    const range = ranges.find((r) => r.key === key) || ranges.find((r) => r.key === '24h') || ranges[0];
 
     const select = el('replayRange');
     select.innerHTML = ranges.map((r) => `<option value="${esc(r.key)}">${esc(r.label)}</option>`).join('');
@@ -915,6 +1017,15 @@
     });
     g.fillStyle = CATEGORIES.attack.color;
     g.fillRect(Math.min(w - 2 * dpr, played * w), 0, 2 * dpr, h);
+    if (r.select && r.select.moved) {
+      const x0 = ((Math.min(r.select.a, r.select.b) - r.from) / (r.to - r.from)) * w;
+      const x1 = ((Math.max(r.select.a, r.select.b) - r.from) / (r.to - r.from)) * w;
+      g.fillStyle = 'rgba(196, 203, 208, .18)';
+      g.fillRect(x0, 0, x1 - x0, h);
+      g.fillStyle = '#c4cbd0';
+      g.fillRect(x0, 0, dpr, h);
+      g.fillRect(Math.max(x0, x1 - dpr), 0, dpr, h);
+    }
   }
 
   // Remaining real time of the replay, e.g. "1:45" or "2 h 10 min"
@@ -941,6 +1052,7 @@
     clearInterval(state.replay.timer);
     clearTimeout(state.replay.timer);
     state.replay = null;
+    state.customRange = null;
     el('replayBar').hidden = true;
     document.body.classList.remove('replaying');
     el('replayBtn').hidden = false;
@@ -1047,12 +1159,36 @@
     el('geoipBtn').onclick = downloadGeoip;
     el('replayBtn').onclick = () => startReplay('24h');
     el('replayRange').onchange = () => startReplay(el('replayRange').value);
-    el('replayTrack').addEventListener('click', (e) => {
-      const r = state.replay;
-      if (!r) return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      seekReplay(r.from + ((e.clientX - rect.left) / rect.width) * (r.to - r.from));
+    // Timeline: a click jumps to that time; dragging across it replays only the marked period
+    const track = el('replayTrack');
+    const timeAt = (e) => {
+      const r = state.replay, rect = track.getBoundingClientRect();
+      return r.from + Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)) * (r.to - r.from);
+    };
+    track.addEventListener('pointerdown', (e) => {
+      if (!state.replay || e.button !== 0) return;
+      try { track.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+      state.replay.select = { x0: e.clientX, a: timeAt(e), b: timeAt(e) };
     });
+    track.addEventListener('pointermove', (e) => {
+      const sel = state.replay && state.replay.select;
+      if (!sel) return;
+      sel.b = timeAt(e);
+      sel.moved = sel.moved || Math.abs(e.clientX - sel.x0) > 5;
+      drawTrack();
+    });
+    const endSelect = (e, cancel) => {
+      const r = state.replay, sel = r && r.select;
+      if (!sel) return;
+      r.select = null;
+      if (cancel) return drawTrack();
+      if (!sel.moved) return seekReplay(sel.a);
+      const from = Math.min(sel.a, sel.b), to = Math.max(sel.a, sel.b);
+      if (to - from < 10 * 60 * 1000) return drawTrack(); // too short to replay
+      startReplay('sel', { from, to });
+    };
+    track.addEventListener('pointerup', (e) => endSelect(e, false));
+    track.addEventListener('pointercancel', (e) => endSelect(e, true));
     el('replayStop').onclick = stopReplay;
     el('replayRetry').onclick = () => {
       const r = state.replay;
@@ -1124,7 +1260,13 @@
       state.drag = null;
       canvas.classList.remove('dragging');
       if (Math.abs(d.dx) + Math.abs(d.dy) < 6) {
-        if (d.touch) showTip(d.at, 24); // a tap shows the details of the nearest location
+        // A tap shows the details of the nearest location, with a button to filter by its country;
+        // a click with the mouse filters right away (a click on the selected country shows all again)
+        if (d.touch) showTip(d.at, 24, true);
+        else {
+          const s = nearestSource(d.at, 12);
+          if (s && s.cc) { setFilter({ cc: state.filter.cc === s.cc ? '' : s.cc }); updateFigures(); }
+        }
         return;
       }
       state.view.x += d.dx;
@@ -1179,9 +1321,42 @@
       const key = btn.dataset.key;
       state.hidden.has(key) ? state.hidden.delete(key) : state.hidden.add(key);
       btn.setAttribute('aria-pressed', String(!state.hidden.has(key)));
-      state.logDirty = true;
-      renderLog();
+      setFilter({});
     });
+
+    // Search, country chip and "Clear filters"
+    let searchTimer;
+    el('search').addEventListener('input', (e) => {
+      clearTimeout(searchTimer);
+      const q = e.target.value.trim().toLowerCase();
+      searchTimer = setTimeout(() => setFilter({ q }), 150);
+    });
+    el('search').addEventListener('keydown', (e) => { if (e.key === 'Escape') setFilter({ q: '' }); });
+    el('ccChip').onclick = () => { setFilter({ cc: '' }); updateFigures(); };
+    el('pathChip').onclick = () => { setFilter({ path: '' }); updateFigures(); };
+    el('clearFilters').onclick = () => setFilter({ all: true });
+
+    // A country or path in the lists or the log shows only that country or path (a second click
+    // shows all again)
+    const pick = (e) => {
+      const item = e.target.closest('[data-cc], [data-path]');
+      if (!item) return;
+      if (item.dataset.cc !== undefined) setFilter({ cc: state.filter.cc === item.dataset.cc ? '' : item.dataset.cc });
+      else setFilter({ path: state.filter.path === item.dataset.path ? '' : item.dataset.path });
+      updateFigures();
+    };
+    for (const id of ['countries', 'attackers', 'paths', 'logs']) {
+      el(id).addEventListener('click', pick);
+      el(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') pick(e); });
+    }
+    const kind = el('pathKind');
+    try { if (localStorage.getItem('arrivals-path-kind') === 'suspicious') state.pathKind = 'suspicious'; } catch { /* storage unavailable */ }
+    kind.value = state.pathKind;
+    kind.onchange = () => {
+      state.pathKind = kind.value;
+      try { localStorage.setItem('arrivals-path-kind', state.pathKind); } catch { /* storage unavailable */ }
+      renderPaths();
+    };
 
     // The map follows the size of its box: window changes, mode switch and the resize grips
     let resizeTimer;
@@ -1190,26 +1365,50 @@
     initGrips();
 
     const tip = el('tooltip');
-    function showTip([x, y], radius) {
+    function nearestSource([x, y], radius) {
       let best = null, bestDist = radius;
       for (const s of state.sources.values()) {
+        if (state.filter.cc && s.cc !== state.filter.cc) continue;
         const d = Math.hypot(s.x - x, s.y - y);
         if (d < bestDist) { bestDist = d; best = s; }
       }
+      return best;
+    }
+    function showTip([x, y], radius, touch) {
+      const best = nearestSource([x, y], radius);
       tip.hidden = !best;
+      canvas.classList.toggle('pickable', !!(best && best.cc && !touch));
       if (!best) return;
+      const only = best.cc && state.filter.cc !== best.cc;
       tip.innerHTML = `<b>${esc(best.place || 'Unknown')}</b><br>${fmt(best.count)} request${best.count === 1 ? '' : 's'}` +
-        `<br><span class="blocked">${fmt(best.blocked)} attacks or blocked</span>`;
+        `<br><span class="blocked">${fmt(best.blocked)} attacks or blocked</span>` +
+        (!best.cc ? '' : touch
+          ? `<br><button type="button" data-cc="${esc(best.cc)}">${only ? 'Show only ' + esc(countryName(best.cc)) : 'Show all countries'}</button>`
+          : `<br><span class="muted">Click: ${only ? 'show only ' + esc(countryName(best.cc)) : 'show all countries'}</span>`);
+      tip.classList.toggle('touch', !!touch);
       tip.style.left = Math.max(4, Math.min(width - 190, x + 12)) + 'px';
       tip.style.top = Math.max(4, Math.min(height - 80, y + 12)) + 'px';
     }
     canvas.addEventListener('mousemove', (e) => { if (!state.drag) showTip(local(e), 10); });
     canvas.addEventListener('mouseleave', () => { tip.hidden = true; });
+    tip.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-cc]');
+      if (!b) return;
+      setFilter({ cc: state.filter.cc === b.dataset.cc ? '' : b.dataset.cc });
+      tip.hidden = true;
+      updateFigures();
+    });
   }
 
   // ------------------------------------------------------------ Helpers
 
   function fmt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function bytes(n) {
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+    return (i ? n.toFixed(n < 10 ? 1 : 0) : n) + ' ' + units[i];
+  }
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }

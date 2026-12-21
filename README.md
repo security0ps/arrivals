@@ -13,12 +13,12 @@ Arrivals runs on ordinary PHP webhosting. No SSH, no Node.js, no database, no Do
 
 ![Arrivals dashboard](docs/screenshot.png)
 
-## What you get
+## What you get in Arrivals Web 1.13.0
 
 - **Live map** of requests, coloured by status: normal, client error, attack, blocked, server error. Attacks are drawn heavier and leave a ring where they hit
-- **Log** of the latest requests with time, place, path and status
-- **Figures** for today and the top attack sources of the last 15 minutes, hour or 24 hours
-- **Replay** of the last 7 days at up to 10080× speed, with an hourly timeline to jump to any moment
+- **Log** of the latest requests with time, place, path and status, **searchable** and filterable by country, path and status
+- **Figures** for today, top countries, **top requested and suspicious paths**, and the top attack sources of the last 15 minutes, hour or 24 hours
+- **Replay** of the last 7 days at up to 10080× speed, with an hourly timeline to jump to any moment or to mark a period
 - **Dashboard and kiosk view** for a wall monitor, resizable, with a layout for 21:9 screens
 - **Phone layout** with two-finger zoom
 - **Privacy by design:** shortened IP addresses, no cookies, nothing sent to third parties
@@ -125,7 +125,10 @@ The ZIP omits `lib/config.php` and includes only `.htaccess` inside `data/`. Avo
 | **Dashboard / Kiosk** | switch at the top; `?kiosk` in the address starts in kiosk view |
 | **Resize** | drag the line between map and log or sidebar; in kiosk view the top-left corner of the log; double-click to reset |
 | **Legend** | click a status to hide or show it |
-| **Replay** | pick last 24 hours, 3 days, 7 days or one day; click the timeline to jump |
+| **Filter by country** | click a point on the map, a country in the lists or a place in the log; click again or on the chip to show all |
+| **Filter by path** | click a path in "Top paths" or in the log |
+| **Search** | type above the log: path, IP, place, country or status, over the latest 2,000 requests in the browser |
+| **Replay** | pick last 24 hours, 3 days, 7 days or one day; click the timeline to jump, drag across it to replay only that period |
 | **Details** | hover or tap a point on the map |
 
 ## Security

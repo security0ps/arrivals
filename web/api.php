@@ -41,6 +41,7 @@ if (isset($_GET['info'])) {
         'version' => AR_VERSION,
         'access' => $byKey ? 'read-key' : 'login',
         'retentionDays' => (int) ar_config()['retention_days'],
+        'storage' => ar_storage(),
         'capabilities' => ['arrivals' => true, 'departures' => false, 'replay' => true],
     ], JSON_UNESCAPED_SLASHES);
     exit;
@@ -124,9 +125,10 @@ if (isset($_GET['summary'])) {
     // First request of a map visit: move data after a data_dir change, delete expired days
     ar_migrate_data();
     ar_daily_cleanup();
-    // First request: totals for today, the latest requests and the attack sources of the last 24 hours.
-    // The files are read line by line; only the totals and the last 200 requests are kept.
+    // First request: totals and top paths for today, the latest requests and the attack sources of the
+    // last 24 hours. The files are read line by line; only the totals and the last requests are kept.
     $stats = ['total' => 0, 'byCategory' => [], 'byCountry' => [], 'since' => strtotime('today') * 1000];
+    $paths = ['requested' => [], 'suspicious' => []];
     $recent = [];
     $attacks = [];
     $from = (int) round(microtime(true) * 1000) - 86400000;
@@ -136,21 +138,25 @@ if (isset($_GET['summary'])) {
         }
     };
     each_event(date('Y-m-d', strtotime('yesterday')), $collect);
-    $end = each_event($today, function (array $row) use (&$stats, &$recent, $collect) {
+    $end = each_event($today, function (array $row) use (&$stats, &$paths, &$recent, $collect) {
         $stats['total']++;
+        ar_count_path($paths[ar_hostile($row) ? 'suspicious' : 'requested'], (string) ($row['p'] ?? ''));
         $stats['byCategory'][$row['c']] = ($stats['byCategory'][$row['c']] ?? 0) + 1;
         $cc = ar_geolocate($row['ip'])['cc'] ?? '';
         if ($cc !== '') {
             $stats['byCountry'][$cc] = ($stats['byCountry'][$cc] ?? 0) + 1;
         }
         $recent[] = $row;
-        if (count($recent) > 400) {
-            $recent = array_slice($recent, -200);
+        if (count($recent) > 2000) {
+            $recent = array_slice($recent, -1000);
         }
         $collect($row);
     });
     $response['stats'] = $stats;
-    $response['events'] = array_map('ar_event', array_slice($recent, -200));
+    $response['paths'] = array_map('ar_top_paths', $paths);
+    $response['storage'] = ar_storage();
+    // The latest 1,000 requests, so the log can be searched and filtered right away
+    $response['events'] = array_map('ar_event', array_slice($recent, -1000));
     $response['attacks'] = array_slice($attacks, -50000);
     // Password still in plain text in config.php: offer the hashed line to paste instead
     if (!$byKey) {
@@ -291,4 +297,40 @@ function gunzip(string $source, string $target): ?string
     gzclose($in);
     fclose($out);
     return filesize($target) > 1000000 ? null : 'downloaded file is too small';
+}
+
+/** Counts one path. A day with many different paths (scanners) is capped: one-off paths are dropped first. */
+function ar_count_path(array &$counts, string $path): void
+{
+    if ($path === '') {
+        return;
+    }
+    $counts[$path] = ($counts[$path] ?? 0) + 1;
+    if (count($counts) > 20000) {
+        $counts = array_filter($counts, fn ($n) => $n > 1);
+    }
+}
+
+/** The 100 most requested paths as [path, count] pairs. */
+function ar_top_paths(array $counts): array
+{
+    arsort($counts);
+    $top = [];
+    foreach (array_slice($counts, 0, 100, true) as $path => $n) {
+        $top[] = [(string) $path, $n];
+    }
+    return $top;
+}
+
+/** Space used in the data folder: stored days and the location database. */
+function ar_storage(): array
+{
+    $events = 0;
+    $days = 0;
+    foreach (glob(AR_DATA . '/events-*.jsonl') ?: [] as $file) {
+        $events += (int) @filesize($file);
+        $days++;
+    }
+    $geoip = is_file(AR_GEOIP) ? (int) filesize(AR_GEOIP) : 0;
+    return ['events' => $events, 'days' => $days, 'geoip' => $geoip, 'total' => $events + $geoip];
 }

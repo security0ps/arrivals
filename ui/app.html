@@ -88,6 +88,12 @@
     <section class="log card" aria-labelledby="logTitle">
       <div class="grip grip-kiosk" data-grip="kiosk" title="Drag to resize, double-click to reset"></div>
       <div class="head"><h2 id="logTitle">Recent requests</h2><span class="muted" id="logcount"></span></div>
+      <div class="filters" role="search">
+        <input id="search" type="search" placeholder="Search path, IP, place or status" aria-label="Search the requests" autocomplete="off" spellcheck="false">
+        <button id="ccChip" class="chip" type="button" hidden title="Show all countries again"></button>
+        <button id="pathChip" class="chip" type="button" hidden title="Show all paths again"></button>
+        <button id="clearFilters" type="button" hidden>Clear filters</button>
+      </div>
       <div class="tablewrap">
         <table>
           <thead><tr><th>Time</th><th>Origin</th><th>Source IP</th><th>Method</th><th>Path</th><th>Status</th></tr></thead>
@@ -119,8 +125,17 @@
         <ol id="attackers" class="ranking hostile"></ol>
       </section>
 
+      <section class="rank paths">
+        <div class="head"><h2>Top paths</h2><select id="pathKind" class="inline" aria-label="Which paths">
+            <option value="requested">requested</option>
+            <option value="suspicious">suspicious</option>
+          </select></div>
+        <ol id="paths" class="ranking pathlist"></ol>
+      </section>
+
       <footer class="credit">
         <span id="since"></span>
+        <span id="storage" hidden></span>
         <span><span id="footState">Live data</span> · Map: Natural Earth · <a href="https://db-ip.com">IP geolocation by DB-IP</a></span>
         <span class="about"><span id="version">Arrivals Web @VERSION@</span> · <a href="https://github.com/security0ps/arrivals" target="_blank" rel="noopener noreferrer">GitHub</a><span id="serverAccess"> · <a href="./?read-key" title="Create a read key for Arrivals Server">Server access</a></span></span>
       </footer>

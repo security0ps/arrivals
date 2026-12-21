@@ -15,4 +15,10 @@ sed -e 's#<title>Arrivals</title>#<title>Arrivals demo</title>#' \
     -e 's#<span id="serverAccess">.*</span></span>#</span>#' \
     ui/app.html > "$out/index.html"
 rm "$out/app.html"
+# Fail the build if a distribution notice is missing or changed.
+cmp LICENSE "$out/LICENSE.txt"
+cmp THIRD_PARTY.md "$out/THIRD_PARTY.md"
+for notice in d3-array-LICENSE.txt d3-geo-LICENSE.txt; do
+    cmp "ui/vendor/$notice" "$out/vendor/$notice"
+done
 echo "$out/index.html"

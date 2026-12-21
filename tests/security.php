@@ -170,6 +170,20 @@ for ($i = 0; $i < 70; $i++) {
 }
 check(count(file(today()) ?: []) - $before === 60, 'at most 60 error pages per IP and minute recorded');
 
+echo "Traffic explorer data\n";
+@unlink("$dir/data/auth.json");
+[$s, , $b] = req('GET', $api, [], null, "admin:$pass");
+$d = json_decode($b, true);
+$requested = array_column($d['paths']['requested'] ?? [], 0);
+$suspicious = array_column($d['paths']['suspicious'] ?? [], 0);
+check(in_array('/blog/2026/my-first-post', $requested, true), 'top paths: ordinary page counted as requested');
+check(in_array('/probe-1', $requested, true) || in_array('/probe-1', $suspicious, true), 'top paths: missing pages counted');
+check(!array_filter(array_merge($requested, $suspicious), fn ($p) => str_contains($p, '@') || str_contains($p, '9f86d0')), 'top paths use the redacted paths');
+check(count($d['paths']['requested']) <= 100 && count($d['paths']['suspicious']) <= 100, 'top paths limited to 100 each');
+$st = $d['storage'] ?? [];
+check(($st['days'] ?? 0) >= 1 && ($st['events'] ?? 0) === array_sum(array_map('filesize', glob("$dir/data/events-*.jsonl"))), 'storage counts the stored days');
+check(count($d['events'] ?? []) > 60 && count($d['events']) <= 1000, 'latest requests for search (up to 1,000)');
+
 echo "Retention\n";
 $old = "$dir/data/events-" . date('Y-m-d', strtotime('-10 days')) . '.jsonl';
 $kept = "$dir/data/events-" . date('Y-m-d', strtotime('-3 days')) . '.jsonl';
@@ -239,6 +253,7 @@ config(['password_hash' => $hash, 'read_key_hash' => hash('sha256', $key)]);
 [$s, , $b] = req('GET', "$api?info", ["X-Arrivals-Key: $key"]);
 $info = json_decode($b, true);
 check($s === 200 && ($info['edition'] ?? '') === 'web' && ($info['access'] ?? '') === 'read-key', 'info with the key');
+check(isset($info['storage']['total']), 'info reports the storage used');
 [$s, , $b] = req('GET', $api, ["X-Arrivals-Key: $key"]);
 $d = json_decode($b, true);
 check($s === 200 && isset($d['events'], $d['cursor']), 'data with the key');
