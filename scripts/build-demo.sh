@@ -1,0 +1,16 @@
+#!/bin/sh
+# Builds the demo with sample data (no server needed): dist/demo/, used for GitHub Pages
+set -eu
+cd "$(dirname "$0")/.."
+out=dist/demo
+rm -rf "$out"
+mkdir -p "$out"
+cp -R ui/. "$out/"
+echo 'window.ARRIVALS_DEMO = true;' > "$out/js/demo-mode.js"
+sed -e 's#<title>Arrivals</title>#<title>Arrivals demo</title>#' \
+    -e 's#<script src="js/demo.js"></script>#<script src="js/demo.js"></script> <script src="js/demo-mode.js"></script>#' \
+    -e "s#@VERSION@#$(cat web/VERSION) (demo)#" \
+    -e 's#<span id="serverAccess">.*</span></span>#</span>#' \
+    ui/app.html > "$out/index.html"
+rm "$out/app.html"
+echo "$out/index.html"

@@ -1,0 +1,9 @@
+# Never commit the real settings (password) or recorded data
+web/lib/config.php
+web/data/*
+!web/data/.htaccess
+*.mmdb
+*.mmdb.gz
+
+dist/
+.DS_Store

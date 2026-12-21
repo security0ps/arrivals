@@ -1,0 +1,23 @@
+name: Checks
+on:
+  push:
+  pull_request:
+# Read-only token: checks never need to write
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Actions are pinned to a commit, not a tag, so a moved tag cannot change what runs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: PHP syntax
+        run: find web tests -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: JavaScript syntax
+        run: for f in ui/js/app.js ui/js/demo.js web/beacon.js; do node --check "$f"; done
+      - name: Build and check package
+        run: scripts/build-web.sh 0.0.0-ci && scripts/verify-package.sh dist/arrivals-web-0.0.0-ci.zip && scripts/build-demo.sh
+      - name: Security tests
+        run: tests/run.sh

@@ -1,0 +1,18 @@
+# Arrivals
+DirectoryIndex index.php
+
+# Pass the login header to PHP (needed when PHP runs as FPM/CGI)
+RewriteEngine On
+RewriteOptions Inherit
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+# Never serve stored data, even if such a file ends up outside data/
+<FilesMatch "\.(jsonl|mmdb|gz|json|log)$">
+  Require all denied
+</FilesMatch>
+
+# Scripts, styles and icons of the map: no content-type guessing.
+# The map's page and API send their full set of security headers from PHP.
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+</IfModule>
