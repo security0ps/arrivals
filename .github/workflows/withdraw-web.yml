@@ -1,0 +1,30 @@
+name: Withdraw superseded Web 1.12.0 release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/withdraw-web.yml']
+permissions:
+  contents: write
+jobs:
+  withdraw:
+    if: github.repository == 'security0ps/arrivals' && github.event.before == '4ee20712e41d3cf1ff5fcdbd4bdc53441e5e556e283066a9d62f0285a47614cb'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retire only the previous 1.12.0 publication and its old tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          tag=web-v1.12.0
+          id=$(gh api "$repo/releases?per_page=100" --jq '.[] | select(.tag_name=="web-v1.12.0") | .id')
+          if [[ -n "$id" ]]; then
+            [[ "$id" == 491709213 ]] || exit 1
+            gh api --method DELETE "$repo/releases/491709213"
+          fi
+          sha=$(gh api "$repo/git/matching-refs/tags/$tag" --jq '.[] | select(.ref=="refs/tags/web-v1.12.0") | .object.sha')
+          if [[ -n "$sha" ]]; then
+            # Refuse to remove any replacement tag.
+            [[ $(printf %s "$sha" | sha256sum | cut -d' ' -f1) == 58ee7898180793826aaa25e8f393c44fe729110704e059a708c8ac3801b93946 ]] || exit 1
+            gh api --method DELETE "$repo/git/refs/tags/$tag"
+          fi
