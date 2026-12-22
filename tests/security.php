@@ -163,11 +163,18 @@ check(in_array('/order/{uuid}', $paths, true), 'UUID removed');
 check(!array_filter($rows, fn ($r) => !str_ends_with($r['ip'], '.0')), 'IP addresses shortened');
 
 echo "Rate limit for error pages\n";
+// The limit counts per calendar minute. Start early in a minute, so the 70 requests cannot run into
+// the next one (that case is tested with a fixed clock in tests/unit.php).
+if ((int) date('s') > 45) {
+    sleep(61 - (int) date('s'));
+}
 @unlink("$dir/data/rate.json");
+$minute = intdiv(time(), 60);
 $before = count(file(today()) ?: []);
 for ($i = 0; $i < 70; $i++) {
     req('GET', "$base/probe-$i");
 }
+check(intdiv(time(), 60) === $minute, 'rate limit test stayed within one minute');
 check(count(file(today()) ?: []) - $before === 60, 'at most 60 error pages per IP and minute recorded');
 
 echo "Traffic explorer data\n";
@@ -183,6 +190,114 @@ check(count($d['paths']['requested']) <= 100 && count($d['paths']['suspicious'])
 $st = $d['storage'] ?? [];
 check(($st['days'] ?? 0) >= 1 && ($st['events'] ?? 0) === array_sum(array_map('filesize', glob("$dir/data/events-*.jsonl"))), 'storage counts the stored days');
 check(count($d['events'] ?? []) > 60 && count($d['events']) <= 1000, 'latest requests for search (up to 1,000)');
+
+echo "Filter completes with the last 24 hours\n";
+$yesterday = date('Y-m-d', time() - 86400);
+$yfile = "$dir/data/events-$yesterday.jsonl";
+$keep = is_file($yfile) ? file_get_contents($yfile) : null;
+$ms = fn ($ago) => (int) ((time() - $ago) * 1000);
+file_put_contents($yfile, json_encode(['t' => $ms(90000), 'ip' => '203.0.113.0', 'm' => 'GET', 'p' => '/old-path', 's' => 404, 'c' => 'client']) . "\n"
+    . json_encode(['t' => $ms(82000), 'ip' => '203.0.113.0', 'm' => 'GET', 'p' => '/old-path', 's' => 404, 'c' => 'client']) . "\n", FILE_APPEND);
+[$s, , $b] = req('GET', "$api?find&path=" . rawurlencode('/old-path'), [], null, "admin:$pass");
+$found = json_decode($b, true)['events'] ?? null;
+check($s === 200 && is_array($found) && count($found) === 1 && $found[0]['path'] === '/old-path', 'path filter loads yesterday within 24 hours, not older');
+[, , $b] = req('GET', "$api?find&path=" . rawurlencode('/blog/2026/my-first-post'), [], null, "admin:$pass");
+$found = json_decode($b, true)['events'] ?? [];
+check($found && !array_filter($found, fn ($e) => $e['path'] !== '/blog/2026/my-first-post'), 'path filter returns only that exact path');
+[$s, , $b] = req('GET', "$api?find&cc=DE", [], null, "admin:$pass");
+check($s === 200 && is_array(json_decode($b, true)['events'] ?? null), 'country filter answers (without location database: nothing found)');
+check(req('GET', "$api?find&cc=../x", [], null, "admin:$pass")[0] === 400, 'invalid country code: 400');
+check(req('GET', "$api?find", [], null, "admin:$pass")[0] === 400, 'no country and no path: 400');
+check(req('GET', "$api?find&cc=DE")[0] === 401, 'needs the login');
+$keep === null ? unlink($yfile) : file_put_contents($yfile, $keep);
+
+echo "Replay of a busy day: the weights add up to the real number\n";
+$saved = [];
+foreach (glob("$dir/data/events-*.jsonl") as $f) {
+    $saved[$f] = file_get_contents($f);
+    unlink($f);
+}
+$busyDay = date('Y-m-d', strtotime('yesterday'));
+foreach ([[15000, 0, 1], [15001, 0, 2], [15002, 0, 2], [30001, 0, 3], [20003, 14500, 21]] as [$normal, $other, $step]) {
+    // Normal requests with errors and attacks spread evenly between them
+    $lines = '';
+    $t = strtotime('yesterday') * 1000;
+    $count = $normal + $other;
+    for ($i = 0, $done = 0; $i < $count; $i++) {
+        $isOther = intdiv(($i + 1) * $other, $count) > $done;
+        $kind = $isOther ? ($done++ % 2 ? ['s' => 404, 'c' => 'attack'] : ['s' => 500, 'c' => 'error']) : ['s' => 200, 'c' => 'ok'];
+        $lines .= json_encode(['t' => $t + $i, 'ip' => '203.0.113.0', 'm' => 'GET', 'p' => "/$i"] + $kind) . "\n";
+    }
+    file_put_contents("$dir/data/events-$busyDay.jsonl", $lines);
+    [, , $b] = req('GET', "$api?day=$busyDay", [], null, "admin:$pass");
+    $d = json_decode($b, true);
+    $sum = 0;
+    $rest = [];
+    foreach ($d['events'] ?? [] as $e) {
+        if ($e['category'] === 'ok') {
+            $sum += $e['w'] ?? 1;
+        } else {
+            $rest[] = $e;
+        }
+    }
+    check(($d['sampled'] ?? 0) === $step && $sum === $normal, "$normal normal requests, $other others: weights add up to $normal (got $sum)");
+    if ($other) {
+        check(count($rest) === $other && !array_filter($rest, fn ($e) => isset($e['w'])) && count(array_unique(array_column($rest, 'path'))) === $other,
+            'errors and attacks all appear one by one, without a weight');
+    }
+}
+unlink("$dir/data/events-$busyDay.jsonl");
+foreach ($saved as $f => $content) {
+    file_put_contents($f, $content);
+}
+
+echo "Cursor catches up without gaps\n";
+$saved = [];
+foreach (glob("$dir/data/events-*.jsonl") as $f) {
+    $saved[$f] = file_get_contents($f);
+    unlink($f);
+}
+$dayFile = fn (int $ago) => "$dir/data/events-" . date('Y-m-d', strtotime("today -$ago days")) . '.jsonl';
+$write = function (int $ago, int $n) use ($dayFile) {
+    $t = strtotime("today -$ago days") * 1000;
+    $lines = '';
+    for ($i = 0; $i < $n; $i++) {
+        $lines .= json_encode(['t' => $t + $i, 'ip' => '203.0.113.0', 'm' => 'GET', 'p' => "/d$ago-$i", 's' => 404, 'c' => 'client']) . "\n";
+    }
+    file_put_contents($dayFile($ago), $lines);
+};
+$write(4, 4500); // more than two answers
+$write(2, 1);    // the day in between has no file
+$write(1, 1999); // together with the day before exactly one full answer
+$write(0, 3);
+$follow = function (string $cursor) use ($api, $pass) {
+    $paths = [];
+    $calls = 0;
+    do {
+        [, , $b] = req('GET', "$api?cursor=$cursor", [], null, "admin:$pass");
+        $d = json_decode($b, true);
+        $paths = array_merge($paths, array_column($d['events'] ?? [], 'path'));
+        $cursor = $d['cursor'] ?? '';
+    } while (($d['more'] ?? false) && ++$calls < 20);
+    return [$paths, $cursor];
+};
+[$paths, $cursor] = $follow(date('Y-m-d', strtotime('today -4 days')) . ':0');
+check(count($paths) === 6503 && count(array_unique($paths)) === 6503, 'four days behind: every request once, none missing');
+check($paths[0] === '/d4-0' && end($paths) === '/d0-2', 'oldest first');
+check($cursor === date('Y-m-d') . ':' . filesize($dayFile(0)), 'cursor ends at the end of today');
+[$paths] = $follow($cursor);
+check($paths === [], 'nothing new: empty answer');
+[$paths] = $follow(date('Y-m-d', strtotime('today -30 days')) . ':0');
+check(count($paths) === 6503, 'cursor older than the stored days: starts with the oldest one');
+file_put_contents($dayFile(1), '{"t":1', FILE_APPEND);
+[$paths] = $follow(date('Y-m-d', strtotime('today -1 day')) . ':0');
+check(count($paths) === 2002, 'incomplete last line of a past day does not block the next day');
+[$paths] = $follow(date('Y-m-d') . ':99999999');
+check(count($paths) === 3, 'day file started again: read from its beginning');
+array_map('unlink', glob("$dir/data/events-*.jsonl"));
+foreach ($saved as $f => $content) {
+    file_put_contents($f, $content);
+}
 
 echo "Retention\n";
 $old = "$dir/data/events-" . date('Y-m-d', strtotime('-10 days')) . '.jsonl';
@@ -254,6 +369,7 @@ config(['password_hash' => $hash, 'read_key_hash' => hash('sha256', $key)]);
 $info = json_decode($b, true);
 check($s === 200 && ($info['edition'] ?? '') === 'web' && ($info['access'] ?? '') === 'read-key', 'info with the key');
 check(isset($info['storage']['total']), 'info reports the storage used');
+check(req('GET', "$api?find&cc=DE", ["X-Arrivals-Key: $key"])[0] === 403, 'key cannot use the filter search');
 [$s, , $b] = req('GET', $api, ["X-Arrivals-Key: $key"]);
 $d = json_decode($b, true);
 check($s === 200 && isset($d['events'], $d['cursor']), 'data with the key');
@@ -287,6 +403,7 @@ check($s === 200 && file_exists($outside . '/' . basename(today())), 'data moved
 check(count(json_decode($b, true)['securityHints'] ?? []) === 0, 'no hint once data is outside');
 array_map('unlink', glob("$outside/*") ?: []);
 @rmdir($outside);
+config(['password_hash' => $hash]); // back to data/ for tests/unit.php
 
 echo $failures ? "\n$failures test(s) failed\n" : "\nall security tests passed\n";
 exit($failures ? 1 : 0);

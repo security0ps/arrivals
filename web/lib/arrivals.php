@@ -204,7 +204,7 @@ function ar_daily_cleanup(): void
 
 /** Simple per-minute limit for page views, keyed by the anonymized IP. */
 /** Per-minute limit per anonymized client IP. $kind 'hit' for page views, 'error' for error pages. */
-function ar_rate_ok(string $kind = 'hit'): bool
+function ar_rate_ok(string $kind = 'hit', ?int $now = null): bool
 {
     $key = $kind . ':' . ar_anonymize($_SERVER['REMOTE_ADDR'] ?? '');
     $fh = @fopen(AR_DATA . '/rate.json', 'c+');
@@ -212,7 +212,7 @@ function ar_rate_ok(string $kind = 'hit'): bool
         return true;
     }
     flock($fh, LOCK_EX);
-    $minute = intdiv(time(), 60);
+    $minute = intdiv($now ?? time(), 60); // $now only for tests; requests always use the current time
     $data = json_decode(stream_get_contents($fh) ?: '', true);
     if (!is_array($data) || ($data['minute'] ?? 0) !== $minute) {
         $data = ['minute' => $minute, 'counts' => []];
@@ -579,6 +579,20 @@ function ar_geolocate(string $ip): ?array
         }
     }
     return $cache[$ip] = $result;
+}
+
+/**
+ * The days (Y-m-d) from $since until $now, oldest first. Goes by calendar day, not by steps of
+ * 24 hours: when the clocks change, 24 hours can touch three days or only one.
+ */
+function ar_days_between(int $since, int $now): array
+{
+    $days = [];
+    $last = date('Y-m-d', $now);
+    for ($d = new DateTime(date('Y-m-d', $since)); $d->format('Y-m-d') <= $last; $d->modify('+1 day')) {
+        $days[] = $d->format('Y-m-d');
+    }
+    return $days;
 }
 
 /** Turns a stored line into the event format the map expects. */

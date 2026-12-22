@@ -62,6 +62,9 @@
     filter: { cc: '', path: '', q: '' },
     paths: { requested: new Map(), suspicious: new Map() },
     pathKind: 'requested',
+    found: new Set(),   // country/path filters already completed with the last 24 hours
+    finding: '',        // the one being loaded
+    epoch: 0,           // counts restarts of the view; answers from before a restart are dropped
     storage: null
   };
 
@@ -101,6 +104,58 @@
     el('clearFilters').hidden = !filtering();
     state.logDirty = true;
     renderLog();
+    findOlder();
+  }
+
+  // The browser only holds the latest requests of today. "Attack sources" covers 24 hours, so a
+  // country or path filter asks the server for the newest 500 matching requests of the last 24 hours
+  // and adds them to the log (not to the totals). Not in the demo and not during a replay.
+  // Runs when a filter is set and again whenever the log starts over with a filter still active
+  // (after a replay, after a longer break in the background, at midnight).
+  const filterKey = () => (state.filter.cc || state.filter.path ? JSON.stringify([state.filter.cc, state.filter.path]) : '');
+
+  async function findOlder() {
+    const { cc, path } = state.filter;
+    const key = filterKey();
+    if (!key || state.demo || state.replay || state.found.has(key)) return;
+    const epoch = state.epoch;
+    state.found.add(key);
+    state.finding = key;
+    renderLog();
+    try {
+      const q = (cc ? '&cc=' + encodeURIComponent(cc) : '') + (path ? '&path=' + encodeURIComponent(path) : '');
+      const data = await fetchJson('api.php?find' + q);
+      if (state.epoch !== epoch) return; // a replay started or the log was loaded again meanwhile
+      const seen = new Set(state.log.map((r) => r.ts + '|' + r.ip + '|' + r.path));
+      const older = (data.events || []).filter((r) => !seen.has(r.ts + '|' + r.ip + '|' + r.path));
+      if (older.length) {
+        state.log = older.concat(state.log).sort((a, b) => a.ts - b.ts);
+        if (state.log.length > LOG_KEEP * 1.5) trimLog();
+      }
+    } catch {
+      if (state.epoch !== epoch) return;
+      state.found.delete(key); // try again next time
+    }
+    if (state.finding === key) state.finding = '';
+    state.logDirty = true;
+    renderLog();
+  }
+
+  // Shortens the log to LOG_KEEP. The oldest requests go first, but those of the active country or path
+  // filter stay as long as possible. Other filters have to ask the server again afterwards.
+  function trimLog() {
+    const { cc, path } = state.filter;
+    const key = filterKey();
+    let excess = state.log.length - LOG_KEEP;
+    if (key) {
+      state.log = state.log.filter((r) => {
+        if (excess <= 0 || ((!cc || r.cc === cc) && (!path || r.path === path))) return true;
+        excess--;
+        return false;
+      });
+    }
+    if (excess > 0) state.log.splice(0, excess);
+    state.found = new Set(state.found.has(key) ? [key] : []);
   }
 
   // Paths counted for the "Top paths" list: suspicious (attacks, blocked) or everything else
@@ -244,7 +299,7 @@
       tickRate();
       state.perSecond[59] += w;
       state.log.push(req);
-      if (state.log.length > LOG_KEEP * 1.5) state.log.splice(0, state.log.length - LOG_KEEP);
+      if (state.log.length > LOG_KEEP * 1.5) trimLog();
       state.logDirty = true;
     }
     if (!animate || !projection || req.lat == null || !matches(req)) return;
@@ -546,10 +601,17 @@
     const filtered = filtering();
     const found = filtered ? state.log.filter(matches) : state.log;
     const rows = found.slice(filtered ? -LOG_FILTERED : -LOG_SIZE).reverse();
+    const fkey = filterKey();
+    const scope = state.finding && state.finding === fkey ? ' · loading the last 24 hours…'
+      : fkey && state.found.has(fkey) && !state.replay ? ' · includes the last 24 hours' : '';
     el('logcount').textContent = filtered
-      ? `${fmt(found.length)} of the last ${fmt(state.log.length)}${found.length > rows.length ? ` · newest ${rows.length} shown` : ''}`
+      ? `${fmt(found.length)} found${found.length > rows.length ? ` · newest ${rows.length} shown` : ''}${scope}`
       : `Latest ${rows.length}`;
-    const days = !!state.replay && state.replay.to - state.replay.from > DAY_MS;
+    // Weekday in the time column for replays over more than a day, and when the log holds requests
+    // from before today (loaded for a filter)
+    const today = new Date().setHours(0, 0, 0, 0);
+    const days = (!!state.replay && state.replay.to - state.replay.from > DAY_MS)
+      || (!state.replay && rows.some((r) => r.ts < today));
     document.querySelector('.log').classList.toggle('days', days); // wider time column for the weekday
     el('logs').innerHTML = rows.map((r) =>
       `<tr><td>${days
@@ -589,9 +651,11 @@
     }
     state.log = recent.slice(-LOG_KEEP);
     state.logDirty = true;
+    restartFind();
     recent.slice(-20).forEach((r, i) => setTimeout(() => addRequest(r, { count: false }), i * 80));
     updateFigures();
     renderLog();
+    findOlder(); // a filter may still be active
   }
 
   // Polls api.php every few seconds; the cursor marks how far the log has been read.
@@ -771,7 +835,15 @@
   const DAY_MS = 86400000;
   const HOUR_MS = 3600000;
 
+  // The log starts over: nothing is completed yet, and answers still on their way no longer count
+  function restartFind() {
+    state.epoch++;
+    state.found = new Set();
+    state.finding = '';
+  }
+
   function resetView(since) {
+    restartFind();
     state.totals = { total: 0, byCategory: {}, byCountry: {}, since };
     state.attackLog = [];
     state.sources.clear();

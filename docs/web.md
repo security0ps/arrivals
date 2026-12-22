@@ -135,9 +135,10 @@ All calls require the login, or the read key for Arrivals Server (see below).
 
 | Call | Returns |
 |---|---|
+| `GET api.php?find&cc=DE` or `&path=/x` | newest 500 requests of the last 24 hours from that country or for that path, for the map's filters (login only) |
 | `GET api.php?info` | edition, version, retention, storage used and what this instance offers |
 | `GET api.php` | today's totals, top 100 requested and suspicious paths, storage used, the last 1,000 requests, attack sources of the last 24 hours, a cursor |
-| `GET api.php?cursor=YYYY-MM-DD:offset` | requests since the cursor and a new cursor |
+| `GET api.php?cursor=YYYY-MM-DD:offset` | requests since the cursor, oldest first, at most 2,000, and a new cursor. `more: true`: the limit was reached, ask again right away. Goes through all stored days, so `<oldest day>:0` fetches everything without gaps or sampling (from 1.13.1, `catchUp` in `?info`) |
 | `GET api.php?summary` | stored days with requests per hour |
 | `GET api.php?day=YYYY-MM-DD` | all requests of one day; above 15,000, normal requests are sampled and carry a weight `w` |
 | `POST api.php?action=geoip` | downloads the location database (map only) |
@@ -175,7 +176,7 @@ Day files are read line by line and never loaded as a whole.
 
 ## Tests
 
-`tests/run.sh` builds the package, installs it in a temporary folder, starts PHP's built-in server and runs `tests/security.php` (login, lockout, locked setup, headers, blocked files, cross-site protection, privacy, rate limit, retention, HTTPS, data folder, top paths, search history and storage totals) and `tests/unit.php` (path redaction, HTTPS detection). It needs only PHP 8 and runs in CI on every push.
+`tests/run.sh` builds the package, installs it in a temporary folder, starts PHP's built-in server and runs `tests/security.php` (login, lockout, locked setup, headers, blocked files, cross-site protection, privacy, rate limit, retention, HTTPS, data folder, top paths, search history, filter search over 24 hours, catching up with an old cursor and storage totals) and `tests/unit.php` (path redaction, HTTPS detection, rate limit with a fixed clock, days of the last 24 hours when the clocks change). It needs only PHP 8 and runs in CI on every push.
 
 Limit: the built-in server does not read `.htaccess`; `docs/router.php` imitates its rules. Check the Apache side once on a real host (`/arrivals/lib/config.php` and `/arrivals/data/` must answer 403).
 

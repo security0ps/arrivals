@@ -4,6 +4,15 @@ Arrivals has two editions: Web (lean, for any PHP webhosting) and Server (planne
 
 ## Arrivals Web
 
+### 1.13.1 – 2026-12-22
+
+- Country and path filters now include the last 24 hours. Before, a country from "Attack sources" (which counts 24 hours) could show an empty log, because the browser only holds the latest requests of today. The map now asks the server for the newest 500 matching requests of the last 24 hours (`api.php?find`, login only, not with the read key) and adds them to the log; the totals stay as they are. The log says "includes the last 24 hours", and shows the weekday when it holds requests from before today
+- The filter keeps the last 24 hours when the log starts over: after a replay, after more than a minute in a background tab and at midnight. A search still loading when a replay starts no longer puts live requests into the replay's log. When the browser shortens its log, requests matching the active filter stay
+- Fetching with an old cursor (`api.php?cursor=`) no longer skips requests: an answer holds up to 2,000, `more` says that there are further ones, and the cursor goes through every stored day in turn. Before, everything beyond 2,000 requests of the cursor's day, and all days between that day and today, were left out. Needed for Arrivals Server; `api.php?info` reports it as `catchUp`
+- Replay of very busy days (more than about 15,000 requests) counts exactly. The last group of the sample carried the full weight, so the total could be a few requests too high, for example 15,002 instead of 15,001. The stored data was always right
+- "Last 24 hours" goes by calendar days: when the clocks change, no day is left out or read twice
+- Tests: the rate-limit test no longer fails when it runs across a minute change. `ar_rate_ok()` takes an optional time for tests (the limit itself is unchanged); new unit tests with a fixed clock cover the limit, the minute change and separate counters per IP and kind. The security tests restore their settings at the end, so the unit tests use the normal data folder. 31 new tests (131 in total)
+
 ### 1.13.0 – 2026-12-21 · Traffic Explorer
 
 - Filter by country: click a point on the map, a country in "Top countries" or "Attack sources", or a place in the log. A chip above the log shows the filter; a second click or the chip shows all again. On phones a tap on a point offers a button

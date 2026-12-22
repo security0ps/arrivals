@@ -34,5 +34,42 @@ eq(ar_is_https(), false, 'X-Forwarded-Proto ignored by default');
 $_SERVER = ['SERVER_PORT' => '80'];
 eq(ar_is_https(), false, 'plain HTTP');
 
+echo "Days of the last 24 hours\n";
+$zone = date_default_timezone_get();
+date_default_timezone_set('Europe/Berlin');
+$last24 = fn (string $now) => implode(' ', ar_days_between(strtotime($now) - 86400, strtotime($now)));
+eq($last24('2026-12-22 12:00'), '2026-12-21 2026-12-22', 'ordinary day: yesterday and today');
+eq($last24('2027-03-29 00:30'), '2027-03-27 2027-03-28 2027-03-29', 'after the 23-hour day in March: no day left out');
+eq($last24('2026-10-25 23:30'), '2026-10-25', '25-hour day in October: read once, not twice');
+eq($last24('2027-01-01 08:00'), '2026-12-31 2027-01-01', 'turn of the year');
+date_default_timezone_set($zone);
+
+echo "Rate limit with a fixed clock\n";
+$limit = (int) (ar_config()['max_errors_per_minute'] ?? 60);
+$_SERVER = ['REMOTE_ADDR' => '203.0.113.7'];
+$t = 1800000000 - 1800000000 % 60; // start of a minute
+@unlink(AR_DATA . '/rate.json');
+$ok = 0;
+for ($i = 0; $i < $limit + 10; $i++) {
+    $ok += ar_rate_ok('error', $t + 30) ? 1 : 0;
+}
+eq($ok, $limit, "$limit error pages per IP and minute, the rest refused");
+eq(ar_rate_ok('error', $t + 59), false, 'still refused at second 59');
+eq(ar_rate_ok('error', $t + 60), true, 'next minute: counter starts again');
+@unlink(AR_DATA . '/rate.json');
+$ok = 0;
+for ($i = 0; $i < $limit; $i++) {
+    $ok += ar_rate_ok('error', $t + 59) ? 1 : 0;
+}
+for ($i = 0; $i < 10; $i++) {
+    $ok += ar_rate_ok('error', $t + 60) ? 1 : 0;
+}
+eq($ok, $limit + 10, 'a run across the minute change is counted in two windows');
+$_SERVER = ['REMOTE_ADDR' => '198.51.100.9'];
+eq(ar_rate_ok('error', $t + 60), true, 'another IP has its own counter');
+$_SERVER = ['REMOTE_ADDR' => '203.0.113.7'];
+eq(ar_rate_ok('hit', $t + 60), true, 'page views and error pages are counted separately');
+@unlink(AR_DATA . '/rate.json');
+
 echo $failures ? "\n$failures unit test(s) failed\n" : "\nall unit tests passed\n";
 exit($failures ? 1 : 0);

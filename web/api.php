@@ -1,10 +1,11 @@
 <?php
 // Data for the map. Requires the login from lib/config.php, or the read key for Arrivals Server.
 //   GET  api.php                 → today's totals, the latest requests and a cursor
-//   GET  api.php?cursor=…        → requests recorded since the cursor
+//   GET  api.php?cursor=…        → requests recorded since the cursor, 2,000 at a time ("more": ask again)
 //   GET  api.php?summary         → stored days with requests per hour (replay overview)
 //   GET  api.php?day=YYYY-MM-DD  → all requests of one day (replay)
 //   GET  api.php?info            → edition, version and what this instance offers
+//   GET  api.php?find&cc=DE / &path=/x → newest 500 requests of the last 24 hours from that country or for that path (map only)
 //   POST api.php?action=geoip    → downloads the current DB-IP City Lite database   (map only)
 //   POST api.php?action=hide-hint → hides a security hint for every browser          (map only)
 // With the read key (header X-Arrivals-Key) only the GET requests work.
@@ -42,7 +43,7 @@ if (isset($_GET['info'])) {
         'access' => $byKey ? 'read-key' : 'login',
         'retentionDays' => (int) ar_config()['retention_days'],
         'storage' => ar_storage(),
-        'capabilities' => ['arrivals' => true, 'departures' => false, 'replay' => true],
+        'capabilities' => ['arrivals' => true, 'departures' => false, 'replay' => true, 'catchUp' => true],
     ], JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -53,6 +54,45 @@ $response = [
     'server' => ['name' => $cfg['server_name'], 'lat' => $cfg['server_lat'], 'lon' => $cfg['server_lon']],
     'geoip' => is_file(AR_GEOIP) ? ['ok' => true, 'ageDays' => intdiv(time() - filemtime(AR_GEOIP), 86400)] : ['ok' => false],
 ];
+
+// Requests of the last 24 hours from one country or for one path, newest 500. Used by the map when a
+// filter finds too little in the requests it has loaded. Not available with the read key.
+if (isset($_GET['find'])) {
+    if ($byKey) {
+        http_response_code(403);
+        exit(json_encode(['ok' => false, 'error' => 'Not available with the read key.']));
+    }
+    $cc = strtoupper((string) ($_GET['cc'] ?? ''));
+    $path = (string) ($_GET['path'] ?? '');
+    if (($cc === '' && $path === '') || ($cc !== '' && preg_match('/^[A-Z]{2}$/', $cc) !== 1) || strlen($path) > 2048) {
+        http_response_code(400);
+        exit(json_encode(['ok' => false, 'error' => 'Give a country code (cc) or a path.']));
+    }
+    $now = time();
+    $since = $now - 86400;
+    $found = [];
+    $countries = [];
+    foreach (ar_days_between($since, $now) as $day) {
+        each_event($day, function (array $row) use ($since, $cc, $path, &$found, &$countries) {
+            if ((int) ($row['t'] ?? 0) < $since * 1000 || ($path !== '' && ($row['p'] ?? '') !== $path)) {
+                return;
+            }
+            if ($cc !== '') {
+                $ip = (string) $row['ip'];
+                $countries[$ip] ??= (ar_geolocate($ip)['cc'] ?? '');
+                if ($countries[$ip] !== $cc) {
+                    return;
+                }
+            }
+            $found[] = $row;
+            if (count($found) > 1000) {
+                $found = array_slice($found, -500);
+            }
+        });
+    }
+    echo json_encode(['ok' => true, 'since' => $since * 1000, 'events' => array_map('ar_event', array_slice($found, -500))], JSON_UNESCAPED_SLASHES);
+    exit;
+}
 
 if (isset($_GET['summary'])) {
     // Replay overview: every stored day with its start time and requests per hour
@@ -97,13 +137,19 @@ if (isset($_GET['summary'])) {
     echo substr($json, 0, -1), ',"events":[';
     $first = true;
     $i = 0;
-    each_event($day, function (array $row) use ($step, &$first, &$i) {
-        if ($row['c'] === 'ok' && $step > 1 && $i++ % $step !== 0) {
-            return;
+    each_event($day, function (array $row) use ($step, $normal, &$first, &$i) {
+        $weight = 1;
+        // Requests recorded after the count above ($i >= $normal, only possible today) are sent one by one
+        if ($row['c'] === 'ok' && $step > 1 && $i < $normal) {
+            $left = $normal - $i;
+            if ($i++ % $step !== 0) {
+                return;
+            }
+            $weight = min($step, $left); // the last group may be smaller
         }
         $event = ar_event($row);
-        if ($row['c'] === 'ok' && $step > 1) {
-            $event['w'] = $step;
+        if ($weight > 1) {
+            $event['w'] = $weight;
         }
         echo $first ? '' : ',', json_encode($event, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         $first = false;
@@ -111,16 +157,28 @@ if (isset($_GET['summary'])) {
     echo ']}';
     exit;
 } elseif (preg_match('/^(\d{4}-\d{2}-\d{2}):(\d+)$/', $_GET['cursor'] ?? '', $m)) {
-    // Follow-up request: everything after the cursor (the cursor day's file, then today's on a new day)
-    $events = [];
-    $offset = (int) $m[2];
-    if ($m[1] !== $today) {
-        $events = read_events($m[1], $offset, 2000);
-        $offset = 0;
+    // Follow-up request: the requests after the cursor, oldest first, at most 2,000 per answer.
+    // The new cursor says exactly how far this answer goes. It only moves on to the next stored day
+    // when a day has been read to its end, so nothing is skipped, however old the cursor is.
+    // "more": the limit was reached, ask again right away.
+    $limit = 2000;
+    [$day, $offset] = [$m[1], (int) $m[2]];
+    $file = AR_DATA . "/events-$day.jsonl";
+    if (is_file($file) && $offset > filesize($file)) {
+        $offset = 0; // the day file was deleted and started again
     }
-    $events = array_merge($events, read_events($today, $offset, 2000, $end));
+    $events = read_events($day, $offset, $limit, $end);
+    if ($day < $today && count($events) < $limit) {
+        foreach (stored_days($day, $today) as $day) {
+            $events = array_merge($events, read_events($day, 0, $limit - count($events), $end));
+            if (count($events) >= $limit) {
+                break;
+            }
+        }
+    }
     $response['events'] = array_map('ar_event', $events);
-    $response['cursor'] = "$today:$end";
+    $response['cursor'] = "$day:$end";
+    $response['more'] = count($events) >= $limit;
 } else {
     // First request of a map visit: move data after a data_dir change, delete expired days
     ar_migrate_data();
@@ -137,7 +195,11 @@ if (isset($_GET['summary'])) {
             $attacks[] = [$row['t'], ar_geolocate($row['ip'])['cc'] ?? ''];
         }
     };
-    each_event(date('Y-m-d', strtotime('yesterday')), $collect);
+    foreach (ar_days_between(intdiv($from, 1000), time()) as $day) {
+        if ($day < $today) {
+            each_event($day, $collect);
+        }
+    }
     $end = each_event($today, function (array $row) use (&$stats, &$paths, &$recent, $collect) {
         $stats['total']++;
         ar_count_path($paths[ar_hostile($row) ? 'suspicious' : 'requested'], (string) ($row['p'] ?? ''));
@@ -203,6 +265,20 @@ function read_events(string $day, int $offset, int $limit, ?int &$end = null): a
     $rows = [];
     $end = each_event($day, function (array $row) use (&$rows) { $rows[] = $row; }, $offset, $limit);
     return $rows;
+}
+
+/** Days with stored requests after $day, oldest first, always ending with $today. */
+function stored_days(string $day, string $today): array
+{
+    $days = [$today];
+    foreach (glob(AR_DATA . '/events-*.jsonl') ?: [] as $file) {
+        $d = substr(basename($file, '.jsonl'), 7);
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) === 1 && $d > $day && $d < $today) {
+            $days[] = $d;
+        }
+    }
+    sort($days);
+    return $days;
 }
 
 /** Downloads DB-IP City Lite (CC BY 4.0) and replaces data/geoip.mmdb. Returns the reason on failure. */
