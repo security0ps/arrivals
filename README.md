@@ -13,9 +13,9 @@ Arrivals runs on ordinary PHP webhosting. No SSH, no Node.js, no database, no Do
 
 ![Arrivals dashboard](docs/screenshot.png)
 
-## What you get in Arrivals Web 1.13.1
+## What you get in Arrivals Web 1.14.0
 
-- **Live map** of requests, coloured by status: normal, client error, attack, blocked, server error. Attacks are drawn heavier and leave a ring where they hit
+- **Live map** of requests, coloured by status: normal, client error, attack, blocked, server error. Attacks are drawn heavier and leave a ring where they hit. Zoom in up to 15×, one click puts your server in the middle
 - **Log** of the latest requests with time, place, path and status, **searchable** and filterable by country, path and status
 - **Figures** for today, top countries, **top requested and suspicious paths**, and the top attack sources of the last 15 minutes, hour or 24 hours
 - **Replay** of the last 7 days at up to 10080× speed, with an hourly timeline to jump to any moment or to mark a period
@@ -38,7 +38,7 @@ Download `arrivals-web-<version>.zip` from [Releases](../../releases) and unpack
 
 ### 2. Settings
 
-In `arrivals/lib/`, copy `config.example.php` to `config.php` and adjust it:
+In `arrivals/lib/`, **copy** `config.example.php` to `config.php` and adjust the copy. Do not rename it: Arrivals needs both files, the example holds the default settings.
 
 ```php
 'server_name' => 'example.com',   // label on the map
@@ -121,7 +121,7 @@ The ZIP omits `lib/config.php` and includes only `.htaccess` inside `data/`. Avo
 
 | | |
 |---|---|
-| **Move and zoom** | drag, scroll or double-click; `⌖` shows the whole world; two fingers on phones |
+| **Move and zoom** | drag, scroll or double-click; `⌖` centers on your server, again for the whole world; two fingers on phones |
 | **Dashboard / Kiosk** | switch at the top; `?kiosk` in the address starts in kiosk view |
 | **Resize** | drag the line between map and log or sidebar; in kiosk view the top-left corner of the log; double-click to reset |
 | **Legend** | click a status to hide or show it |
@@ -194,7 +194,7 @@ scripts/   build-web.sh, build-demo.sh
 - Plain PHP 8 and plain JavaScript; d3-geo for the map projection; no build tools
 - `scripts/build-web.sh` builds `dist/arrivals/` and the release ZIP; `scripts/build-demo.sh` builds a demo with sample data
 - Try it without a server: `scripts/build-demo.sh && php -S 127.0.0.1:8080 -t dist/demo`
-- Security tests: `tests/run.sh` (needs only PHP 8); package check: `scripts/verify-package.sh dist/arrivals-web-<version>.zip`
+- Security tests: `tests/run.sh` (needs only PHP 8); browser tests for the map: `tests/run-ui.sh` (needs Node.js 22 and Chrome); package check: `scripts/verify-package.sh dist/arrivals-web-<version>.zip`
 - For maintainers, set `web/VERSION` and add matching notes under `docs/releases/web-v<version>.md`. A push of the notes to `main` prepares a GitHub release draft with the tested ZIP and its checksum. Review the draft and publish it manually.
 - Local test of the web edition: [docs/web.md](docs/web.md#local-testing)
 - Logo and colours: [docs/brand.md](docs/brand.md)

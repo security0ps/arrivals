@@ -23,7 +23,11 @@
   const SOURCE_FADE_MS = 3 * 60 * 1000;
   const POLL_MS = 3000;
   const RETRY_MAX_MS = 5 * 60 * 1000;
-  const MAX_ZOOM = 5;
+  const MAX_ZOOM = 15;
+  const DETAIL_ZOOM = 2.5;  // from here on the finer map is used
+  const CENTER_ZOOM = 2;    // the button for centering zooms in at least this far
+  // Next to this script, with the same ?v=, so that an update never mixes old and new files
+  const DETAIL_URL = document.currentScript.src.replace('app.js', 'world-detail.js');
   const ARC_STYLE = {
     normal: { path: 0.12, pathWidth: 0.8, trail: 1.3, head: 1.4, alpha: 0.75 },
     notice: { path: 0.17, pathWidth: 0.85, trail: 1.6, head: 1.65, alpha: 0.9 },
@@ -40,6 +44,9 @@
 
   const state = {
     server: { name: 'web server', lat: 50.11, lon: 8.68 },
+    // Arrivals Server only: the watched websites (null in Arrivals Web), and the chosen one ('' = all)
+    targets: null,
+    target: '',
     hidden: new Set(),
     paused: false,
     view: { k: 1, x: 0, y: 0 }, // zoom factor and pan offset on top of the fitted map
@@ -82,7 +89,7 @@
     if (!q) return true;
     if (!req._text) {
       req._text = [req.path, req.ip, req.city, req.cc, countryName(req.cc), req.method, req.status,
-        CATEGORIES[req.category] && CATEGORIES[req.category].label].join(' ').toLowerCase();
+        CATEGORIES[req.category] && CATEGORIES[req.category].label, targetName(req.target)].join(' ').toLowerCase();
     }
     return req._text.includes(q);
   }
@@ -124,10 +131,11 @@
     renderLog();
     try {
       const q = (cc ? '&cc=' + encodeURIComponent(cc) : '') + (path ? '&path=' + encodeURIComponent(path) : '');
-      const data = await fetchJson('api.php?find' + q);
+      const data = await fetchJson('api.php?find' + q + targetQuery());
       if (state.epoch !== epoch) return; // a replay started or the log was loaded again meanwhile
-      const seen = new Set(state.log.map((r) => r.ts + '|' + r.ip + '|' + r.path));
-      const older = (data.events || []).filter((r) => !seen.has(r.ts + '|' + r.ip + '|' + r.path));
+      const id = (r) => r.ts + '|' + r.ip + '|' + r.path + '|' + (r.target || '');
+      const seen = new Set(state.log.map(id));
+      const older = (data.events || []).filter((r) => !seen.has(id(r)));
       if (older.length) {
         state.log = older.concat(state.log).sort((a, b) => a.ts - b.ts);
         if (state.log.length > LOG_KEEP * 1.5) trimLog();
@@ -170,7 +178,9 @@
   const clock = () => (state.replay ? state.replay.virtual : Date.now());
 
   let width = 0, height = 0, dpr = 1;
-  let projection = null, background = null, serverPoint = [0, 0];
+  let projection = null, background = null;
+  let origin = [0, 0];   // a fixed place on the map, to follow how far it was moved
+  let points = [];       // where the connections end: one point per website, with its label
 
   // Land without Antarctica: the map is fitted to this so the continents sit in the middle
   const fitShape = {
@@ -181,6 +191,7 @@
   // ------------------------------------------------------------ Map
 
   function resize() {
+    const middle = state.view.k > 1 && projection ? middleOfView() : null;
     width = Math.max(320, canvas.clientWidth);
     height = Math.max(200, canvas.clientHeight);
     dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -188,17 +199,38 @@
     canvas.height = height * dpr;
 
     buildProjection();
-    serverPoint = projection([state.server.lon, state.server.lat]);
+    if (middle) {
+      // The same place stays in the middle, whatever the new size is
+      const [x, y] = middle();
+      state.view.x += width / 2 - x;
+      state.view.y += height / 2 - y;
+      buildProjection();
+    }
+    placeTargets();
 
     drawBackground();
     state.arcs = [];
     for (const s of state.sources.values()) [s.x, s.y] = projection([s.lon, s.lat]);
   }
 
+  // Remembers the place in the middle of the map; the result says where it is after a new projection
+  function middleOfView() {
+    const at = [width / 2, height / 2];
+    const place = projection.invert(at);
+    const back = place && place.every(isFinite) && projection(place);
+    if (back && Math.hypot(back[0] - at[0], back[1] - at[1]) < 1) return () => projection(place);
+    // Beside the globe there is no place: keep the position relative to the map
+    const s = projection.scale(), [tx, ty] = projection.translate();
+    return () => {
+      const f = projection.scale() / s, [nx, ny] = projection.translate();
+      return [nx + (at[0] - tx) * f, ny + (at[1] - ty) * f];
+    };
+  }
+
   // Fits the continents into the canvas, then applies zoom and pan
   function buildProjection() {
     projection = d3.geoNaturalEarth1()
-      .rotate([-state.server.lon, 0])
+      .rotate([-centerLon(), 0])
       .fitExtent([[16, 16], [width - 16, height - 16]], fitShape);
     const { k, x, y } = state.view;
     const [tx, ty] = projection.translate();
@@ -206,9 +238,139 @@
     projection.scale(projection.scale() * k).translate([cx + (tx - cx) * k + x, cy + (ty - cy) * k + y]);
   }
 
+  // ------------------------------------------------------------ Websites (targets)
+
+  const targetQuery = () => (state.target ? '&target=' + encodeURIComponent(state.target) : '');
+  const severalTargets = () => !!state.targets && state.targets.length > 1;
+  function targetName(id) {
+    const t = id && state.targets && state.targets.find((x) => x.id === id);
+    return t ? t.name : '';
+  }
+
+  // Middle of the map: the web server, or the mean direction of all websites. It does not depend on
+  // the chosen one, so the map does not turn when another website is picked.
+  function centerLon() {
+    const list = (state.targets || []).filter((t) => t.lat != null);
+    if (!list.length) return state.server.lon;
+    let x = 0, y = 0;
+    for (const t of list) { x += Math.cos(t.lon * Math.PI / 180); y += Math.sin(t.lon * Math.PI / 180); }
+    return Math.hypot(x, y) < 0.01 ? list[0].lon : Math.atan2(y, x) * 180 / Math.PI;
+  }
+
+  // Places the end points. Websites at (nearly) the same spot, for example at the same host, are
+  // stacked below each other so that every one stays visible with its name.
+  const STACK = 19;
+  function placeTargets() {
+    origin = projection([centerLon(), 0]);
+    const shown = state.targets
+      ? state.targets.filter((t) => t.lat != null && (!state.target || t.id === state.target))
+      : [{ id: '', ...state.server }];
+    const groups = [];
+    for (const t of shown) {
+      const [x, y] = projection([t.lon, t.lat]);
+      const near = groups.find((g) => Math.hypot(g.x - x, g.y - y) < STACK);
+      if (near) near.list.push(t); else groups.push({ x, y, list: [t] });
+    }
+    // Stacks that would grow into each other become one
+    for (let i = 0; i < groups.length; i++) {
+      for (let j = groups.length - 1; j > i; j--) {
+        const a = groups[i], b = groups[j];
+        if (Math.abs(a.x - b.x) < STACK && Math.abs(a.y - b.y) < ((a.list.length + b.list.length) / 2) * STACK) {
+          a.list.push(...b.list);
+          groups.splice(j, 1);
+          j = groups.length;
+        }
+      }
+    }
+    points = groups.flatMap((g) => g.list.map((t, i) => (
+      { id: t.id, name: t.name, x: g.x, y: g.y + (i - (g.list.length - 1) / 2) * STACK })));
+
+    // Labels: right of the point, or left of it if another point or label is in the way
+    ctx.font = LABEL_FONT;
+    const taken = points.map((p) => [p.x - 7, p.y - 7, p.x + 7, p.y + 7]);
+    const free = (r) => r[0] >= 0 && r[2] <= width && !taken.some((t) => r[0] < t[2] && r[2] > t[0] && r[1] < t[3] && r[3] > t[1]);
+    const stacked = points.length > 1;
+    for (const p of points) {
+      const tw = ctx.measureText(p.name).width;
+      // A single point keeps its label above right, as in Arrivals Web
+      const dy = stacked ? 4 : -13;
+      const rect = (lx) => [lx - 4, p.y + dy - 12, lx + tw + 4, p.y + dy + 5];
+      const right = stacked ? p.x + 14 : Math.min(width - tw - 12, p.x + 10);
+      const left = p.x - 14 - tw;
+      const lx = !stacked || free(rect(right)) || !free(rect(left)) ? right : left;
+      p.label = { x: lx, dy, tw };
+      taken.push(rect(lx));
+    }
+  }
+
+  // The point where a request arrives; null if the place of its website is not known (yet)
+  const pointFor = (req) => (state.targets ? points.find((p) => p.id === req.target) : points[0]) || null;
+
+  // Another website, or all of them: everything on the page starts over with its data
+  function pickTarget(id) {
+    if (id === state.target) return;
+    state.target = id;
+    try { localStorage.setItem('arrivals-target', id); } catch { /* storage unavailable */ }
+    el('targetPick').value = id;
+    if (state.replay) {
+      startReplay(state.replay.range.key, state.replay.range.key === 'sel' ? { from: state.replay.from, to: state.replay.to } : undefined);
+      return;
+    }
+    resetView(Date.now());
+    state.cursor = null;
+    placeTargets();
+    setStatus('live', 'Loading');
+    updateFigures();
+    renderLog();
+    if (wake) wake();
+  }
+
+  function showTargets(data) {
+    if (!data.targets) return;
+    const key = JSON.stringify(data.targets);
+    if (key !== state.targetsKey) {
+      state.targetsKey = key;
+      const first = !state.targets;
+      state.targets = data.targets;
+      const pick = el('targetPick');
+      pick.innerHTML = '<option value="">All websites</option>' + data.targets.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');
+      pick.value = state.target;
+      pick.hidden = data.targets.length < 2;
+      if (!first) resize(); // the place of a website became known
+    }
+    showSources(data.sources || []);
+  }
+
+  // Connection of each source: a short summary in the header, details on click
+  const SOURCE_STATE = {
+    ok: 'connected', starting: 'connecting…', key: 'check the read key', blocked: 'blocked by the website',
+    network: 'not reachable', server: 'website reports an error', answer: 'unexpected answer', update: 'update needed', storage: 'storage error'
+  };
+  function showSources(list) {
+    const bad = list.filter((s) => s.state !== 'ok' && s.state !== 'starting');
+    const starting = list.some((s) => s.state === 'starting');
+    const btn = el('sourcesBtn');
+    btn.hidden = list.length < 2 && !bad.length && !list.some((s) => s.gaps.length);
+    if (btn.hidden) el('sourcesPanel').hidden = true;
+    const text = bad.length === 1 ? `${bad[0].name}: ${SOURCE_STATE[bad[0].state] || bad[0].state}`
+      : bad.length ? `${bad.length} of ${list.length} sources failing`
+        : starting ? 'Sources connecting…' : `${list.length} source${list.length === 1 ? '' : 's'} ok`;
+    if (btn.textContent !== text) btn.textContent = text;
+    btn.className = bad.length ? 'is-offline' : starting ? '' : 'is-live';
+    const day = (d) => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    const html = list.map((s) => `<li><b>${esc(s.name)}</b><span class="${s.state === 'ok' ? 'ok' : s.state === 'starting' ? 'muted' : 'blocked'}"><i class="dot"></i> ${esc(SOURCE_STATE[s.state] || s.state)}</span>` +
+      `<span class="muted">${s.version ? 'Arrivals Web ' + esc(s.version) + ' · ' : ''}${s.lastSuccess
+        ? 'last contact ' + new Date(s.lastSuccess).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        : 'no contact since the server started'}</span>` +
+      (s.message ? `<span>${esc(s.message)}</span>` : '') +
+      s.gaps.map((g) => `<span class="attack">Requests may be missing from ${esc(day(g.from))} to ${esc(day(g.to))}: the server was away longer than the website keeps its data</span>`).join('') + '</li>').join('');
+    const out = el('sourcesList');
+    if (out.dataset.html !== html) { out.dataset.html = html; out.innerHTML = html; }
+  }
+
   // Redraws after zoom or pan. With keepArcs (pan only) connections in flight move along with the map.
-  function applyView(keepArcs) {
-    const old = serverPoint;
+  function applyView(keepArcs, zooming) {
+    const old = origin;
     const { k } = state.view;
     if (k === 1) { state.view.x = 0; state.view.y = 0; }
     // Zoomed in, one finger moves the map; at full view it scrolls the page
@@ -216,11 +378,11 @@
     state.view.x = Math.max(-width * k / 2, Math.min(width * k / 2, state.view.x));
     state.view.y = Math.max(-height * k / 2, Math.min(height * k / 2, state.view.y));
     buildProjection();
-    serverPoint = projection([state.server.lon, state.server.lat]);
-    drawBackground();
+    placeTargets();
+    drawBackground(zooming);
     for (const s of state.sources.values()) [s.x, s.y] = projection([s.lon, s.lat]);
     if (keepArcs) {
-      const shift = [serverPoint[0] - old[0], serverPoint[1] - old[1]];
+      const shift = [origin[0] - old[0], origin[1] - old[1]];
       for (const a of state.arcs) {
         a.sx += shift[0]; a.tx += shift[0]; a.cx += shift[0];
         a.sy += shift[1]; a.ty += shift[1]; a.cy += shift[1];
@@ -240,17 +402,65 @@
     v.x = (width / 2 + v.x - mx) * f + mx - width / 2;
     v.y = (height / 2 + v.y - my) * f + my - height / 2;
     v.k = k;
+    applyView(false, true);
+  }
+
+  // Puts the website in the middle and keeps the zoom. Several websites: the middle between them,
+  // zoomed out as far as needed to see them all. Already there: back to the whole world.
+  function centerView() {
+    const v = state.view;
+    const shown = state.targets
+      ? state.targets.filter((t) => t.lat != null && (!state.target || t.id === state.target))
+      : [state.server];
+    // Places relative to the middle of the canvas, at zoom 1 and without moving the map
+    const at = shown.map((t) => projection([t.lon, t.lat]))
+      .map(([x, y]) => [(x - width / 2 - v.x) / v.k, (y - height / 2 - v.y) / v.k]);
+    let next = { k: 1, x: 0, y: 0 };
+    if (at.length) {
+      const [x0, x1] = d3.extent(at, (p) => p[0]), [y0, y1] = d3.extent(at, (p) => p[1]);
+      const fit = Math.min(width * 0.8 / Math.max(x1 - x0, 1), height * 0.8 / Math.max(y1 - y0, 1));
+      const k = Math.max(1, Math.min(fit, Math.max(CENTER_ZOOM, v.k)));
+      const goal = { k, x: -(x0 + x1) / 2 * k, y: -(y0 + y1) / 2 * k };
+      const there = Math.abs(goal.k - v.k) < 0.001 && Math.hypot(goal.x - v.x, goal.y - v.y) < 2;
+      if (!there) next = goal;
+    }
+    state.view = next;
     applyView();
   }
 
-  function drawBackground() {
+  // The finer map is a file of its own, loaded the first time somebody zooms in. Where drawing it
+  // takes too long, the simple one is shown while zooming and the finer one right after.
+  let detailScript = null, detailCost = 0, detailTimer = 0;
+  function worldMap(moving) {
+    clearTimeout(detailTimer);
+    if (state.view.k < DETAIL_ZOOM) return window.WORLD;
+    if (window.WORLD_DETAIL) {
+      if (!moving || detailCost < 30) return window.WORLD_DETAIL;
+      detailTimer = setTimeout(drawBackground, 150);
+      return window.WORLD;
+    }
+    if (!detailScript) {
+      detailScript = document.createElement('script');
+      detailScript.src = DETAIL_URL;
+      detailScript.onload = () => drawBackground();
+      detailScript.onerror = () => { detailScript.remove(); detailScript = null; }; // next zoom tries again
+      document.head.append(detailScript);
+    }
+    return window.WORLD;
+  }
+
+  function drawBackground(moving) {
+    const started = performance.now();
+    const world = worldMap(moving === true);
+    // Only what is visible, or drawing gets slow when zoomed in
+    projection.clipExtent([[-20, -20], [width + 20, height + 20]]);
     background = document.createElement('canvas');
     background.width = width * dpr;
     background.height = height * dpr;
     const g = background.getContext('2d');
     g.scale(dpr, dpr);
     const path = d3.geoPath(projection, g);
-    const land = { type: 'MultiPolygon', coordinates: window.WORLD.land };
+    const land = { type: 'MultiPolygon', coordinates: world.land };
 
     g.fillStyle = MAP.ocean;
     g.fillRect(0, 0, width, height);
@@ -279,10 +489,11 @@
     g.fill();
 
     g.beginPath();
-    path({ type: 'MultiLineString', coordinates: window.WORLD.borders });
+    path({ type: 'MultiLineString', coordinates: world.borders });
     g.strokeStyle = MAP.border;
     g.lineWidth = 0.6;
     g.stroke();
+    if (world === window.WORLD_DETAIL) detailCost = performance.now() - started;
   }
 
   // ------------------------------------------------------------ Incoming requests
@@ -319,7 +530,9 @@
 
     if (state.paused) return;
     const [sx, sy] = p;
-    const [tx, ty] = serverPoint;
+    const end = pointFor(req);
+    if (!end) return;
+    const { x: tx, y: ty } = end;
     const dist = Math.hypot(tx - sx, ty - sy);
     if (dist < 4) return;
     state.arcs.push({
@@ -448,7 +661,7 @@
     state.impacts = rings.slice(-120);
 
     ctx.globalAlpha = 1;
-    drawServer();
+    points.forEach(drawTarget);
   }
 
   function pointOn(a, t) {
@@ -456,8 +669,9 @@
     return [u * u * a.sx + 2 * u * t * a.cx + t * t * a.tx, u * u * a.sy + 2 * u * t * a.cy + t * t * a.ty];
   }
 
-  function drawServer() {
-    const [x, y] = serverPoint;
+  const LABEL_FONT = '500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+
+  function drawTarget({ x, y, name, label }) {
     ctx.fillStyle = MAP.ocean;
     ctx.strokeStyle = MAP.label;
     ctx.lineWidth = 1.2;
@@ -470,15 +684,12 @@
     ctx.arc(x, y, 2.5, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    const label = state.server.name;
-    const tw = ctx.measureText(label).width;
-    const lx = Math.min(width - tw - 12, x + 10);
-    const ly = y - 13;
+    ctx.font = LABEL_FONT;
+    const ly = y + label.dy;
     ctx.fillStyle = '#101315';
-    ctx.fillRect(lx - 4, ly - 12, tw + 8, 17);
+    ctx.fillRect(label.x - 4, ly - 12, label.tw + 8, 17);
     ctx.fillStyle = MAP.label;
-    ctx.fillText(label, lx, ly);
+    ctx.fillText(name, label.x, ly);
   }
 
   // ------------------------------------------------------------ Figures and tables
@@ -613,12 +824,14 @@
     const days = (!!state.replay && state.replay.to - state.replay.from > DAY_MS)
       || (!state.replay && rows.some((r) => r.ts < today));
     document.querySelector('.log').classList.toggle('days', days); // wider time column for the weekday
+    const sites = severalTargets() && !state.target; // name of the website in front of the path
+    document.querySelector('.log').classList.toggle('sites', sites);
     el('logs').innerHTML = rows.map((r) =>
       `<tr><td>${days
         ? new Date(r.ts).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
         : new Date(r.ts).toLocaleTimeString('en-GB')}</td>` +
       `<td${r.cc ? ` data-cc="${esc(r.cc)}" class="pick" title="Show only ${esc(countryName(r.cc))}"` : ''}>${esc(r.city || countryName(r.cc))} <span class="muted">· ${esc(r.cc || '–')}</span></td>` +
-      `<td>${esc(r.ip)}</td><td>${esc(r.method)}</td><td data-path="${esc(r.path)}" class="pick" title="Show only this path">${esc(r.path)}</td>` +
+      `<td>${esc(r.ip)}</td><td>${esc(r.method)}</td><td data-path="${esc(r.path)}" class="pick" title="Show only this path">${sites && r.target ? `<span class="site" data-target="${esc(r.target)}" title="Show only ${esc(targetName(r.target))}">${esc(targetName(r.target))}</span>` : ''}${esc(r.path)}</td>` +
       `<td class="${r.category}"><i class="dot"></i>${r.status || '–'}<span class="label"> ${CATEGORIES[r.category].label}</span></td></tr>`
     ).join('') || `<tr><td colspan="6">${filtered && state.log.length ? 'No request matches the filter' : 'No requests yet'}</td></tr>`;
   }
@@ -652,7 +865,8 @@
     state.log = recent.slice(-LOG_KEEP);
     state.logDirty = true;
     restartFind();
-    recent.slice(-20).forEach((r, i) => setTimeout(() => addRequest(r, { count: false }), i * 80));
+    const epoch = state.epoch;
+    recent.slice(-20).forEach((r, i) => setTimeout(() => { if (state.epoch === epoch) addRequest(r, { count: false }); }, i * 80));
     updateFigures();
     renderLog();
     findOlder(); // a filter may still be active
@@ -690,9 +904,9 @@
   async function poll() {
     while (!state.stopped) {
       if (state.replay || document.hidden) { await sleep(state.replay ? 500 : 60000); continue; }
-      const cursor = state.cursor;
+      const { cursor, epoch } = state;
       try {
-        const res = await fetch('api.php' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
+        const res = await fetch('api.php' + (cursor ? '?cursor=' + encodeURIComponent(cursor) + targetQuery() : targetQuery().replace('&', '?')),
           { credentials: 'same-origin', cache: 'no-store' });
         if (res.status === 401) { loginExpired(); return; }
         if (res.status === 429) {
@@ -702,10 +916,15 @@
           await sleep(wait * 1000);
           continue;
         }
+        if (res.status === 400 && state.target && state.epoch === epoch) {
+          pickTarget(''); // the remembered website no longer exists
+          continue;
+        }
         if (!res.ok) throw new Error(res.status);
         const data = await res.json();
         retryMs = POLL_MS;
-        if (state.replay || state.cursor !== cursor) continue; // a replay started meanwhile
+        // Meanwhile a replay started, the view was loaded again or another website was chosen
+        if (state.replay || state.cursor !== cursor || state.epoch !== epoch) continue;
         if (cursor && data.cursor.slice(0, 10) !== cursor.slice(0, 10)) {
           // A new day began: load today's totals again so the figures start from zero
           resetView(Date.now());
@@ -717,6 +936,7 @@
         el('noticeText').textContent = outdated
           ? `The location database is ${data.geoip.ageDays} days old. A new version is published every month.`
           : 'The location database is missing, so requests cannot be placed on the map yet.';
+        showTargets(data);
         if (!cursor) {
           init({ server: data.server, stats: data.stats, recent: data.events, attacks: data.attacks, paths: data.paths, storage: data.storage });
           showHashNotice(data.passwordHashLine);
@@ -724,7 +944,7 @@
         } else {
           const batch = data.events;
           // Spread the batch over the polling interval so it does not arrive as one block
-          batch.forEach((r, i) => setTimeout(() => { if (!state.replay) addRequest(r); }, (i / batch.length) * POLL_MS));
+          batch.forEach((r, i) => setTimeout(() => { if (!state.replay && state.epoch === epoch) addRequest(r); }, (i / batch.length) * POLL_MS));
         }
         state.cursor = data.cursor;
         setStatus('live', 'Live');
@@ -864,7 +1084,7 @@
   let demoDays = null;
   const replaySource = {
     async summary() {
-      if (!state.demo) return fetchJson('api.php?summary');
+      if (!state.demo) return fetchJson('api.php?summary' + targetQuery());
       if (!demoDays) {
         demoDays = new Map();
         for (const e of window.ArrivalsDemo.history(24 * 7, 14000)) {
@@ -881,7 +1101,7 @@
       return { days: days.sort((x, y) => x.start - y.start), now: Date.now() };
     },
     async day(date) {
-      if (!state.demo) return (await fetchJson('api.php?day=' + encodeURIComponent(date))).events;
+      if (!state.demo) return (await fetchJson('api.php?day=' + encodeURIComponent(date) + targetQuery())).events;
       return demoDays.get(date).events;
     }
   };
@@ -916,9 +1136,14 @@
   async function startReplay(key, custom) {
     const btn = el('replayBtn');
     btn.disabled = true;
+    const target = state.target;
     let summary;
     try {
       summary = await replaySource.summary();
+      if (state.target !== target) { // another website was chosen meanwhile
+        if (!state.replay) btn.disabled = false;
+        return;
+      }
     } catch (err) {
       btn.disabled = false;
       setStatus('offline', 'Replay could not be loaded');
@@ -954,6 +1179,7 @@
       speed: Number(el('replaySpeed').value), lastTick: performance.now()
     };
     resetView(range.from);
+    placeTargets();
     el('replayBar').hidden = false;
     document.body.classList.add('replaying');
     btn.hidden = true;
@@ -1160,6 +1386,16 @@
     } catch { /* storage unavailable */ }
   }
 
+  // Kiosk view: the legend sits beside the floating log, or above it if there is no room
+  function placeLegend() {
+    const log = document.querySelector('.log'), layout = document.querySelector('.layout');
+    const legend = el('legend');
+    const up = document.body.classList.contains('kiosk')
+      && log.offsetLeft < 16 + legend.offsetWidth + 12;
+    document.body.classList.toggle('legend-up', up);
+    layout.style.setProperty('--legend-bottom', log.offsetHeight + 26 + 'px');
+  }
+
   function initGrips() {
     for (const name of Object.keys(SIZES)) {
       try {
@@ -1270,6 +1506,16 @@
     el('replaySpeed').onchange = () => {
       if (state.replay) state.replay.speed = Number(el('replaySpeed').value);
     };
+    // Arrivals Server: website to show (?target=… in the address wins over the remembered choice)
+    try { state.target = localStorage.getItem('arrivals-target') || ''; } catch { /* storage unavailable */ }
+    const wanted = new URLSearchParams(location.search).get('target');
+    if (wanted !== null) state.target = wanted;
+    el('targetPick').onchange = () => pickTarget(el('targetPick').value);
+    const panel = el('sourcesPanel'), sourcesBtn = el('sourcesBtn');
+    const showPanel = (open) => { panel.hidden = !open; sourcesBtn.setAttribute('aria-expanded', String(open)); };
+    sourcesBtn.onclick = () => showPanel(panel.hidden);
+    document.addEventListener('click', (e) => { if (!panel.hidden && !panel.contains(e.target) && e.target !== sourcesBtn) showPanel(false); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !panel.hidden) { showPanel(false); sourcesBtn.focus(); } });
     const windowSelect = el('attackWindow');
     try { const w = localStorage.getItem('arrivals-attack-window'); if (ATTACK_WINDOWS[w]) state.attackWindow = w; } catch { /* storage unavailable */ }
     windowSelect.value = state.attackWindow;
@@ -1280,7 +1526,7 @@
     };
     el('zoomIn').onclick = () => zoomBy(1.5);
     el('zoomOut').onclick = () => zoomBy(1 / 1.5);
-    el('zoomReset').onclick = () => { state.view = { k: 1, x: 0, y: 0 }; applyView(); };
+    el('zoomReset').onclick = centerView;
 
     // Drag to move the map, double-click to zoom in at that point. On touch screens two fingers
     // pinch to zoom; one finger moves the map once it is zoomed in, otherwise it scrolls the page.
@@ -1411,8 +1657,9 @@
     // A country or path in the lists or the log shows only that country or path (a second click
     // shows all again)
     const pick = (e) => {
-      const item = e.target.closest('[data-cc], [data-path]');
+      const item = e.target.closest('[data-target], [data-cc], [data-path]');
       if (!item) return;
+      if (item.dataset.target !== undefined) { pickTarget(item.dataset.target); return; }
       if (item.dataset.cc !== undefined) setFilter({ cc: state.filter.cc === item.dataset.cc ? '' : item.dataset.cc });
       else setFilter({ path: state.filter.path === item.dataset.path ? '' : item.dataset.path });
       updateFigures();
@@ -1431,6 +1678,8 @@
     };
 
     // The map follows the size of its box: window changes, mode switch and the resize grips
+    const legendSpace = new ResizeObserver(placeLegend);
+    for (const box of [el('stage'), el('legend'), document.querySelector('.log')]) legendSpace.observe(box);
     let resizeTimer;
     new ResizeObserver(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resize, 120); }).observe(el('stage'));
 

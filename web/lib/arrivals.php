@@ -23,12 +23,47 @@ function ar_config(): array
 {
     static $config = null;
     if ($config === null) {
+        if (!is_file(__DIR__ . '/config.example.php')) {
+            ar_missing_defaults();
+        }
         $config = require __DIR__ . '/config.example.php';
         if (is_file(__DIR__ . '/config.php')) {
             $config = array_merge($config, require __DIR__ . '/config.php');
         }
     }
     return $config;
+}
+
+/**
+ * config.example.php is gone, usually renamed to config.php instead of copied. Says so on the map's
+ * page instead of a bare error 500. Runs before anything else is set up, so it uses nothing from here.
+ */
+function ar_missing_defaults(): never
+{
+    $script = basename((string) ($_SERVER['SCRIPT_NAME'] ?? ''));
+    $status = (int) ($_SERVER['REDIRECT_STATUS'] ?? 0);
+    error_log('Arrivals: lib/config.example.php is missing. Copy it from the download; it holds the default settings.');
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    if ($script === 'hit.php' || $status >= 400) {
+        // Visitors of the website: an error page keeps its status and says nothing about Arrivals
+        http_response_code($status >= 400 ? $status : 204);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit($status >= 400 ? "Error $status\n" : '');
+    }
+    http_response_code(503);
+    if ($script !== 'index.php') {
+        header('Content-Type: text/plain; charset=utf-8');
+        exit("Arrivals: the file lib/config.example.php is missing.\n");
+    }
+    header("Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    header('Content-Type: text/html; charset=utf-8');
+    exit('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        . '<title>Arrivals – file missing</title><link rel="icon" href="brand/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"></head>'
+        . '<body class="setup"><main class="setup-card"><img src="brand/arrivals.svg" alt="Arrivals" width="103" height="24">'
+        . '<h1>A file is missing</h1><p><code>lib/config.example.php</code> is not there. Arrivals needs it at all times: it holds the default settings, and <code>config.php</code> only what you change.</p>'
+        . '<p>Upload <code>lib/config.example.php</code> from the download again and reload this page. Leave your <code>config.php</code> as it is.</p>'
+        . '<p class="muted">This happens when the file was renamed to <code>config.php</code>. Copy it instead, so both exist.</p></main></body></html>');
 }
 
 // ------------------------------------------------------------------ Recording
@@ -768,11 +803,11 @@ function ar_read_key_page(): void
         . '<h1>Read key for Arrivals Server</h1>'
         . '<p>With this key, your Arrivals Server can fetch the recorded requests of this site. It can only read: no settings, no downloads, no map.</p>'
         . '<p class="muted">' . ($active ? 'A read key is currently set. Using this new one replaces it, and the old key stops working.' : 'No read key is set yet, so no other machine can fetch the data.') . '</p>'
-        . '<p>1. Put this key into the settings of your Arrivals Server. It is shown only now:</p>'
+        . '<p><b>1. On your Arrivals Server:</b> save this key as the only line of the key file, for example <code>config/keys/my-website.key</code>. It is shown only now:</p>'
         . '<pre class="hashline" id="key">' . $h($new['key']) . '</pre><button type="button" data-copy="key" hidden>Copy</button>'
-        . '<p>2. Open <code>lib/config.php</code>, add this line (or replace the existing <code>read_key_hash</code> line) and save:</p>'
+        . '<p><b>2. Here on this website:</b> open <code>arrivals/lib/config.php</code> on the webspace, replace the <code>read_key_hash</code> line with this one (or add it) and save:</p>'
         . '<pre class="hashline" id="line">' . $h($new['line']) . '</pre><button type="button" data-copy="line" hidden>Copy</button>'
-        . '<p class="muted">Reloading this page creates a different key. To revoke access, empty <code>read_key_hash</code>.</p>'
+        . '<p class="muted">Both parts belong together. Reloading this page creates a different key. To revoke access, empty <code>read_key_hash</code>.</p>'
         . '<p><a href="./">Back to the map</a></p>'
         . '</main><script src="js/copy.js?v=' . rawurlencode(AR_VERSION) . '"></script></body></html>';
     exit;

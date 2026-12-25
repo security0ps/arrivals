@@ -24,6 +24,8 @@
         <button id="modeDashboard" type="button" aria-pressed="true">Dashboard</button>
         <button id="modeKiosk" type="button" aria-pressed="false">Kiosk</button>
       </div>
+      <select id="targetPick" aria-label="Website" hidden></select>
+      <button id="sourcesBtn" type="button" aria-expanded="false" aria-controls="sourcesPanel" hidden></button>
       <span id="status" class="status">Connecting</span>
       <time id="clock" class="mono"></time>
       <button id="replayBtn" type="button">Replay</button>
@@ -31,6 +33,7 @@
       <button id="fullBtn" type="button">Fullscreen</button>
     </div>
   </header>
+  <section id="sourcesPanel" class="sources" aria-label="Sources" hidden><ul id="sourcesList"></ul></section>
 
   <section id="hashNotice" class="notice" hidden>
     <p>Your password is stored in plain text. In <code>lib/config.php</code>, replace the <code>'password' =&gt; …</code> line with this one, then reload:<br><code id="hashLine" class="hashline"></code></p>
@@ -79,7 +82,7 @@
       <div class="zoom">
         <button id="zoomIn" type="button" aria-label="Zoom in" title="Zoom in (or scroll / double-click the map)">+</button>
         <button id="zoomOut" type="button" aria-label="Zoom out" title="Zoom out">−</button>
-        <button id="zoomReset" type="button" aria-label="Reset map" title="Reset view">⌖</button>
+        <button id="zoomReset" type="button" aria-label="Center on the server" title="Center on the server (again: whole world)">⌖</button>
       </div>
     </section>
 

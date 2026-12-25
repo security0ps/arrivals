@@ -45,7 +45,9 @@ button, select {
   font-size: 12px;
   cursor: pointer;
 }
-button:hover, select:hover { background: #262a2e; }
+/* Own arrow for lists, so its distance to the edge is the same in every browser */
+select { appearance: none; padding-right: 30px; background-image: url("brand/chevron.svg"); background-repeat: no-repeat; background-position: right 11px center; }
+button:hover, select:hover { background-color: #262a2e; }
 button:focus-visible, select:focus-visible { outline: 2px solid #aeb8bf; outline-offset: 1px; }
 button:disabled { opacity: .6; cursor: default; }
 
@@ -70,6 +72,21 @@ button:disabled { opacity: .6; cursor: default; }
 .status.is-demo::before { border-color: var(--attack); }
 .status.is-replay::before { border: 0; background: var(--attack); }
 .status.is-offline::before { border: 0; background: var(--blocked); }
+
+/* Arrivals Server: choice of the website and connection of the sources */
+#targetPick { max-width: 200px; text-overflow: ellipsis; }
+#sourcesBtn { display: inline-flex; align-items: center; gap: 7px; max-width: 280px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#sourcesBtn::before { content: ""; flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+#sourcesBtn.is-live::before { background: var(--ok); }
+#sourcesBtn.is-offline::before { background: var(--blocked); }
+.sources { position: fixed; z-index: 10; top: 60px; right: 20px; width: min(420px, calc(100% - 24px)); max-height: calc(100% - 80px); overflow: auto; border: 1px solid #3b4146; border-radius: 6px; background: #1b1f23; font-size: 12px; }
+.sources ul { margin: 0; padding: 0; list-style: none; }
+.sources li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.sources li:last-child { border-bottom: 0; }
+.sources b { overflow: hidden; font-weight: 550; text-overflow: ellipsis; }
+.sources li > :nth-child(n + 3) { grid-column: 1 / 3; overflow-wrap: anywhere; }
+td .site { display: inline-block; max-width: 130px; overflow: hidden; margin-right: 10px; padding: 0 6px; border: 1px solid #34393e; border-radius: 3px; color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11px; text-overflow: ellipsis; vertical-align: bottom; }
+td .site:hover { border-color: #6b747b; color: var(--fg); }
 
 .notice { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 20px; border-bottom: 1px solid var(--line); background: #1d1a14; }
 .notice p { margin: 0; }
@@ -127,6 +144,15 @@ th:nth-child(6) { width: 172px; }
   th:nth-child(3), td:nth-child(3), th:nth-child(4), td:nth-child(4) { display: none; }
   th:nth-child(2) { width: 26%; }
 }
+/* With the name of the website in front of the path, the path needs more room */
+@container (max-width: 820px) {
+  .log.sites td .site { max-width: 45%; margin-right: 6px; padding: 0 4px; }
+}
+@container (max-width: 640px) {
+  .log.sites td .label { display: none; }
+  .log.sites th:nth-child(6) { width: 74px; }
+  .log.sites th:nth-child(2) { width: 24%; }
+}
 @container (max-width: 520px) {
   td .label { display: none; }
   th:nth-child(6) { width: 70px; }
@@ -158,7 +184,7 @@ tr:hover td { background: #181c20; }
 .ranking .meter div { height: 100%; background: #8c989f; }
 .ranking.hostile .meter div { background: var(--blocked); }
 .ranking .empty { grid-column: 1 / -1; color: var(--muted); }
-select.inline { padding: 2px 4px; border-color: transparent; background: none; color: var(--muted); font-size: 12px; }
+select.inline { padding: 2px 20px 2px 4px; border-color: transparent; background-color: transparent; background-position: right 5px center; color: var(--muted); font-size: 12px; }
 select.inline:hover { border-color: #34393e; }
 .rank .head { align-items: center; }
 /* Clickable list entries: a country filters, a path goes into the search */
@@ -259,6 +285,10 @@ body.resizing { cursor: grabbing; user-select: none; }
   body.kiosk .log th, body.kiosk .log td { padding: 7px 12px; }
   body.kiosk .log th { background: transparent; }
   body.kiosk .legend { left: 16px; bottom: 16px; }
+  /* No room beside the log: the legend goes above it, and the log leaves space for it and the figures */
+  body.kiosk.legend-up .legend { bottom: var(--legend-bottom); }
+  body.kiosk.legend-up .log { max-height: min(var(--klog-h, 46%), calc(100% - 166px)); }
+  body.kiosk.legend-up.replaying .log { max-height: min(var(--klog-h, 46%), calc(100% - 226px)); }
   /* During a replay its bar takes the top row, the floating panels move below it */
   body.kiosk .replay { top: 16px; width: calc(100% - 32px); }
   body.kiosk.replaying .figures, body.kiosk.replaying .attackers { top: 76px; }
@@ -269,6 +299,13 @@ body.resizing { cursor: grabbing; user-select: none; }
 @media (max-width: 900px) {
   body { overflow: auto; height: auto; }
   .bar { height: auto; padding: 8px 12px; gap: 8px; }
+  .bar:has(#targetPick:not([hidden])), .bar:has(#sourcesBtn:not([hidden])) { flex-wrap: wrap; }
+  .bar:has(#targetPick:not([hidden])) { justify-content: flex-start; }
+  .bar:has(#targetPick:not([hidden])) .controls { display: contents; color: var(--muted); font-size: 12px; }
+  #targetPick { flex: 1 1 190px; min-width: 0; max-width: none; min-height: 36px; }
+  .bar .controls #sourcesBtn { flex: 1 1 170px; order: 1; min-width: 0; max-width: none; }
+  .bar .controls #replayBtn, .bar .controls #pauseBtn { order: 2; }
+  .sources { top: 12px; right: 12px; }
   .brand { font-size: 15px; }
   .controls { gap: 8px; }
   .controls button { min-height: 36px; padding: 6px 12px; }

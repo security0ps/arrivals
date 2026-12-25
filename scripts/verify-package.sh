@@ -11,7 +11,7 @@ grep -Eq '^Copyright [(]c[)] [0-9]{4} security0ps$' "$root/LICENSE" || { echo "u
 for f in arrivals/LICENSE.txt arrivals/THIRD_PARTY.md arrivals/lib/MaxMind/LICENSE arrivals/vendor/d3-array-LICENSE.txt arrivals/vendor/d3-geo-LICENSE.txt \
          arrivals/index.php arrivals/api.php arrivals/hit.php arrivals/beacon.js arrivals/app.html \
          arrivals/.htaccess arrivals/lib/.htaccess arrivals/data/.htaccess arrivals/lib/arrivals.php \
-         arrivals/lib/config.example.php arrivals/js/app.js arrivals/js/copy.js arrivals/brand/favicon.svg; do
+         arrivals/lib/config.example.php arrivals/js/app.js arrivals/js/world-detail.js arrivals/js/copy.js arrivals/brand/favicon.svg; do
   echo "$list" | grep -Fqx "$f" || { echo "missing: $f"; fail=1; }
 done
 

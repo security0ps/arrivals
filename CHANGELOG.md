@@ -4,6 +4,21 @@ Arrivals has two editions: Web (lean, for any PHP webhosting) and Server (planne
 
 ## Arrivals Web
 
+### 1.14.0 – 2026-12-25
+
+- The map zooms in up to 15× (before 5×). A finer map keeps the coasts sharp; it is loaded only when somebody zooms in
+- `⌖` puts the server in the middle of the map; a second click shows the whole world
+- The place in the middle of the map stays there when the map changes its size: kiosk view, full screen, other window sizes. Before, a zoomed-in map moved away, at 15× out of sight
+- Kiosk view: the floating log no longer covers the legend. Without room beside the log, the legend sits above it
+- A missing `lib/config.example.php` (renamed instead of copied) is explained on the map's page; before, there was only error 500. Visitors of the website see a plain error page as usual
+- `scripts/check-site.sh example.com` checks from outside whether a website with Arrivals is set up safely: login, blocked folders, HTTPS, security headers and `beacon.js`. 5 slow requests; `--full` also looks for forgotten files and backups
+- Lists (replay period and speed, attack sources, top paths) have their own arrow with the same distance to the edge in every browser
+- Server access: says clearly that the key belongs into the key file on Arrivals Server and the `read_key_hash` line into `config.php` of the website
+- The shared interface is prepared for several websites in Arrivals Server; nothing changes in Arrivals Web
+- Browser tests for the map and the kiosk view: `tests/run-ui.sh`
+- After a restart of the view (replay, longer break) requests from before no longer appear late
+- Tests: the rate limit test repeats once if a slow machine runs into the next minute, instead of failing
+
 ### 1.13.1 – 2026-12-22
 
 - Country and path filters now include the last 24 hours. Before, a country from "Attack sources" (which counts 24 hours) could show an empty log, because the browser only holds the latest requests of today. The map now asks the server for the newest 500 matching requests of the last 24 hours (`api.php?find`, login only, not with the read key) and adds them to the log; the totals stay as they are. The log says "includes the last 24 hours", and shows the weekday when it holds requests from before today

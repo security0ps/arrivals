@@ -163,16 +163,21 @@ check(in_array('/order/{uuid}', $paths, true), 'UUID removed');
 check(!array_filter($rows, fn ($r) => !str_ends_with($r['ip'], '.0')), 'IP addresses shortened');
 
 echo "Rate limit for error pages\n";
-// The limit counts per calendar minute. Start early in a minute, so the 70 requests cannot run into
-// the next one (that case is tested with a fixed clock in tests/unit.php).
-if ((int) date('s') > 45) {
-    sleep(61 - (int) date('s'));
-}
-@unlink("$dir/data/rate.json");
-$minute = intdiv(time(), 60);
-$before = count(file(today()) ?: []);
-for ($i = 0; $i < 70; $i++) {
-    req('GET', "$base/probe-$i");
+// The limit counts per calendar minute (the change of the minute is tested with a fixed clock in
+// tests/unit.php). Start early in a minute; if a slow machine runs into the next one anyway, once more.
+for ($try = 1; $try <= 2; $try++) {
+    if ((int) date('s') > 45 || $try > 1) {
+        sleep(61 - (int) date('s'));
+    }
+    @unlink("$dir/data/rate.json");
+    $minute = intdiv(time(), 60);
+    $before = count(file(today()) ?: []);
+    for ($i = 0; $i < 70; $i++) {
+        req('GET', "$base/probe-$i");
+    }
+    if (intdiv(time(), 60) === $minute) {
+        break;
+    }
 }
 check(intdiv(time(), 60) === $minute, 'rate limit test stayed within one minute');
 check(count(file(today()) ?: []) - $before === 60, 'at most 60 error pages per IP and minute recorded');
@@ -210,6 +215,18 @@ check(req('GET', "$api?find&cc=../x", [], null, "admin:$pass")[0] === 400, 'inva
 check(req('GET', "$api?find", [], null, "admin:$pass")[0] === 400, 'no country and no path: 400');
 check(req('GET', "$api?find&cc=DE")[0] === 401, 'needs the login');
 $keep === null ? unlink($yfile) : file_put_contents($yfile, $keep);
+
+echo "config.example.php missing\n";
+rename("$dir/lib/config.example.php", "$dir/lib/away.php");
+[$c, , $b] = req('GET', "$base/arrivals/");
+check($c === 503 && str_contains($b, 'config.example.php') && str_contains($b, 'Copy it instead'), 'the page says which file is missing');
+[$c, , $b] = req('GET', $api);
+check($c === 503 && str_contains($b, 'config.example.php'), 'api.php: plain message, no data');
+[$c, , $b] = req('GET', "$base/some-missing-page");
+check($c === 404 && !str_contains($b, 'config'), 'visitors: the error page keeps its status and says nothing about it');
+rename("$dir/lib/away.php", "$dir/lib/config.example.php");
+[$c] = req('GET', "$base/arrivals/");
+check($c === 401, 'file back: login as usual');
 
 echo "Replay of a busy day: the weights add up to the real number\n";
 $saved = [];

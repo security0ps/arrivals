@@ -25,7 +25,7 @@ Map in the browser ─► every 3 s api.php?cursor=… ◄───────�
 
 ## Setup
 
-1. **Settings.** Copy `arrivals/lib/config.example.php` to `arrivals/lib/config.php` and adjust it:
+1. **Settings.** **Copy** `arrivals/lib/config.example.php` to `arrivals/lib/config.php` and adjust the copy (do not rename it, both files are needed):
    - `password_hash`: leave empty for now; while it is empty the map is locked and `/arrivals/` shows a form that creates this line from a password you choose (step 3)
    - `server_name`: label on the map, for example your domain
    - `server_lat`, `server_lon`: where your server is
@@ -106,7 +106,7 @@ Upload the new `arrivals` folder over the old one, including new folders such as
 
 - **Dashboard / Kiosk** switch at the top. `?kiosk` in the address always starts in kiosk view.
 - **Resizing:** drag the line between map and log, or between map and figures. In kiosk view, drag the top-left corner of the log. The browser remembers the sizes; double-click a line or the corner to restore the default. On screens 21:9 and wider the log sits next to the map.
-- **Map:** drag to move, scroll or double-click to zoom, `⌖` shows the whole world. On touch screens, two fingers zoom and move; tap a point for details.
+- **Map:** drag to move, scroll or double-click to zoom, `⌖` puts your server in the middle; a second click shows the whole world. Zoomed in, a finer map is loaded once (about 1 MB, 0.3 MB if the webhosting compresses it). Places are estimated from the IP address, so a point can be off by many kilometres. On touch screens, two fingers zoom and move; tap a point for details.
 - **Figures** count from midnight (server time). Attack sources count suspicious requests (scanner paths, attack patterns, scanner tools), whether answered or blocked.
 - **Replay** plays back stored days: last 24 hours, 3 days, 7 days or a single day, 2× to 10080×. Click the timeline to jump. If a day cannot be loaded, the replay stops there and offers **Try again**.
 - **Polling** stops when the login is no longer valid, waits longer after each error (3 s up to 5 min) and pauses while the tab is in the background. Many failed logins in a short time can get your IP blocked by the host.
@@ -176,7 +176,7 @@ Day files are read line by line and never loaded as a whole.
 
 ## Tests
 
-`tests/run.sh` builds the package, installs it in a temporary folder, starts PHP's built-in server and runs `tests/security.php` (login, lockout, locked setup, headers, blocked files, cross-site protection, privacy, rate limit, retention, HTTPS, data folder, top paths, search history, filter search over 24 hours, catching up with an old cursor and storage totals) and `tests/unit.php` (path redaction, HTTPS detection, rate limit with a fixed clock, days of the last 24 hours when the clocks change). It needs only PHP 8 and runs in CI on every push.
+`tests/run.sh` builds the package, installs it in a temporary folder, starts PHP's built-in server and runs `tests/security.php` (login, lockout, locked setup, headers, blocked files, cross-site protection, privacy, rate limit, retention, HTTPS, data folder, top paths, search history, filter search over 24 hours, catching up with an old cursor and storage totals) and `tests/unit.php` (path redaction, HTTPS detection, rate limit with a fixed clock, days of the last 24 hours when the clocks change). It needs only PHP 8 and runs in CI on every push. `tests/run-ui.sh` checks the map and the kiosk view in Chrome with sample data (Node.js 22, no packages); it is started by hand.
 
 Limit: the built-in server does not read `.htaccess`; `docs/router.php` imitates its rules. Check the Apache side once on a real host (`/arrivals/lib/config.php` and `/arrivals/data/` must answer 403).
 
@@ -192,3 +192,13 @@ php -S 127.0.0.1:8099 -t /tmp/site docs/router.php
 ```
 
 Then open `http://127.0.0.1:8099/arrivals/` and request a few missing pages such as `/.env`.
+
+## Checking a website from outside
+
+After the setup, an update or a change of the folders (macOS and Linux, needs `curl`; only for your own websites):
+
+```sh
+scripts/check-site.sh example.com
+```
+
+It sends 5 requests, 5 seconds apart, and shows status codes, never the contents of a file. It stops by itself when the host seems to block it. `--full` also looks for forgotten files such as `/.env` and backups; hosts may take that for an attack and block your connection for a while, so use it rarely and over mobile data. `UNSAFE` means something is open that must not be, `CHECK` is worth a look. Requests that end in an error page appear on the map, which shows that recording works. The script does not find weak passwords, outdated software or holes in other parts of the website.
